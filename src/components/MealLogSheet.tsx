@@ -1,0 +1,521 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  Mic,
+  Square,
+  Type,
+  Upload,
+  X,
+} from 'lucide-react';
+import { authFetch } from '../lib/firebase.ts';
+import type { NutritionItemDTO } from '../shared/types.ts';
+
+type LogMode = 'photo' | 'voice' | 'text';
+
+interface MealLogSheetProps {
+  item: NutritionItemDTO | null;
+  date: string;
+  onClose: () => void;
+  onSaved: (updated: {
+    templateId: number;
+    completed: boolean;
+    inputSource: 'check' | 'text' | 'voice' | 'photo';
+    logText: string | null;
+    aiNote: string | null;
+    updatedAt: string;
+  }) => void;
+}
+
+export const MealLogSheet: React.FC<MealLogSheetProps> = ({
+  item,
+  date,
+  onClose,
+  onSaved,
+}) => {
+  const [mode, setMode] = useState<LogMode>('photo');
+  const [logText, setLogText] = useState('');
+  const [aiNote, setAiNote] = useState('');
+  const [inputSource, setInputSource] = useState<'text' | 'voice' | 'photo'>('text');
+
+  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [processing, setProcessing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Voice recording state
+  const [recording, setRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (item) {
+      setLogText(item.logText ?? '');
+      setAiNote(item.aiNote ?? '');
+      if (
+        item.inputSource === 'photo' ||
+        item.inputSource === 'voice' ||
+        item.inputSource === 'text'
+      ) {
+        setMode(item.inputSource);
+        setInputSource(item.inputSource);
+      } else {
+        setMode('photo');
+        setInputSource('text');
+      }
+      setPhotoPreview(null);
+      setError(null);
+      setRecording(false);
+      setRecordSeconds(0);
+    }
+    return () => {
+      if (timerRef.current) window.clearInterval(timerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+    };
+  }, [item]);
+
+  if (!item) return null;
+
+  const handlePhotoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+
+    if (!file.type.startsWith('image/')) {
+      setError('Please select a valid image file.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = String(reader.result ?? '');
+      setPhotoPreview(dataUrl);
+      const base64 = dataUrl.split(',')[1];
+      if (!base64) return;
+
+      setProcessing(true);
+      try {
+        const res = await authFetch('/api/ai/analyze-meal-photo', {
+          method: 'POST',
+          body: JSON.stringify({
+            imageBase64: base64,
+            mimeType: file.type,
+            mealTitle: item.title,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not analyze meal photo.');
+        }
+        setLogText(data.description ?? '');
+        setAiNote(data.nutritionNote ?? '');
+        setInputSource('photo');
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Meal photo analysis failed. Try typing instead.',
+        );
+      } finally {
+        setProcessing(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const startRecording = async () => {
+    setError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : 'audio/mp4';
+
+      const recorder = new MediaRecorder(stream, { mimeType });
+      chunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (timerRef.current) {
+          window.clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        const blob = new Blob(chunksRef.current, { type: mimeType });
+        if (blob.size < 400) {
+          setError('Recording was too short. Please hold and speak clearly.');
+          return;
+        }
+
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          const dataUrl = String(reader.result ?? '');
+          const base64 = dataUrl.split(',')[1];
+          if (!base64) return;
+          setProcessing(true);
+          try {
+            const res = await authFetch('/api/ai/transcribe-audio', {
+              method: 'POST',
+              body: JSON.stringify({
+                audioBase64: base64,
+                mimeType,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              throw new Error(data.error || 'Voice transcription failed.');
+            }
+            setLogText((prev) =>
+              prev.trim() ? `${prev.trim()}; ${data.transcript}` : data.transcript,
+            );
+            setInputSource('voice');
+          } catch (err) {
+            setError(
+              err instanceof Error
+                ? err.message
+                : 'Unable to transcribe audio. Please try again.',
+            );
+          } finally {
+            setProcessing(false);
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      recorder.start();
+      setRecording(true);
+      setRecordSeconds(0);
+      timerRef.current = window.setInterval(() => {
+        setRecordSeconds((s) => s + 1);
+      }, 1000);
+    } catch (err) {
+      console.error('Microphone error:', err);
+      setError('Microphone permission is needed to record voice notes.');
+    }
+  };
+
+  const stopRecording = () => {
+    if (mediaRecorderRef.current && recording) {
+      mediaRecorderRef.current.stop();
+      setRecording(false);
+    }
+  };
+
+  const handleSave = async () => {
+    const trimmed = logText.trim();
+    if (!trimmed) {
+      setError('Add a photo, record a voice note, or enter what you ate.');
+      return;
+    }
+
+    setError(null);
+    setSaving(true);
+    try {
+      const res = await authFetch('/api/nutrition/log', {
+        method: 'POST',
+        body: JSON.stringify({
+          date,
+          templateId: item.id,
+          completed: true,
+          inputSource: inputSource,
+          logText: trimmed,
+          aiNote: aiNote.trim() || null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save meal.');
+      onSaved({
+        templateId: item.id,
+        completed: true,
+        inputSource: data.inputSource,
+        logText: data.logText,
+        aiNote: data.aiNote,
+        updatedAt: data.updatedAt,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save meal.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleClear = async () => {
+    setError(null);
+    setSaving(true);
+    try {
+      const res = await authFetch('/api/nutrition/log', {
+        method: 'POST',
+        body: JSON.stringify({
+          date,
+          templateId: item.id,
+          completed: false,
+          inputSource: 'check',
+          logText: null,
+          aiNote: null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to clear meal log.');
+      onSaved({
+        templateId: item.id,
+        completed: false,
+        inputSource: 'check',
+        logText: null,
+        aiNote: null,
+        updatedAt: data.updatedAt,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear meal log.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const formatTimer = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 backdrop-blur-xs animate-fade-in"
+      onClick={onClose}
+    >
+      <div
+        className="w-full sm:max-w-lg max-h-[90dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-white p-6 shadow-2xl animate-sheet-up"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mx-auto mb-4 h-1.5 w-10 rounded-full bg-[#E2E6E3] sm:hidden" />
+
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="text-xs font-medium text-[#059669]">Log Meal · {date}</p>
+            <h2 className="mt-0.5 font-display text-xl font-bold text-[#141816]">
+              {item.title}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] min-w-[44px] -mr-2 -mt-1 flex items-center justify-center rounded-xl text-[#525B56] hover:bg-[#EEF1EE]"
+            aria-label="Close meal log sheet"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Segmented Input Selector */}
+        <div className="mt-5 grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[#EEF1EE]">
+          <button
+            type="button"
+            onClick={() => setMode('photo')}
+            className={`min-h-[44px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+              mode === 'photo'
+                ? 'bg-white text-[#141816] shadow-xs'
+                : 'text-[#525B56] hover:text-[#141816]'
+            }`}
+          >
+            <Camera className="w-4 h-4" />
+            <span>Photo</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('voice')}
+            className={`min-h-[44px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+              mode === 'voice'
+                ? 'bg-white text-[#141816] shadow-xs'
+                : 'text-[#525B56] hover:text-[#141816]'
+            }`}
+          >
+            <Mic className="w-4 h-4" />
+            <span>Voice</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode('text');
+              setInputSource('text');
+            }}
+            className={`min-h-[44px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+              mode === 'text'
+                ? 'bg-white text-[#141816] shadow-xs'
+                : 'text-[#525B56] hover:text-[#141816]'
+            }`}
+          >
+            <Type className="w-4 h-4" />
+            <span>Text</span>
+          </button>
+        </div>
+
+        {/* Mode Area */}
+        <div className="mt-5">
+          {mode === 'photo' && (
+            <div className="space-y-3">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={handlePhotoFile}
+                className="hidden"
+              />
+              {photoPreview ? (
+                <div className="relative overflow-hidden rounded-2xl border border-[#E2E6E3]">
+                  <img
+                    src={photoPreview}
+                    alt="Meal preview"
+                    className="w-full h-44 object-cover"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={processing}
+                    className="absolute bottom-3 right-3 min-h-[40px] px-3.5 rounded-xl bg-[#141816]/90 text-xs font-semibold text-white hover:bg-[#141816]"
+                  >
+                    Retake Photo
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={processing}
+                  className="w-full min-h-[120px] rounded-2xl border border-dashed border-[#BFC8C2] bg-[#F6F7F6] hover:bg-[#EEF1EE] transition-colors flex flex-col items-center justify-center gap-2 px-4 text-center"
+                >
+                  <Upload className="w-6 h-6 text-[#059669]" />
+                  <span className="text-sm font-semibold text-[#141816]">
+                    Snap or upload your meal photo
+                  </span>
+                  <span className="text-xs text-[#525B56]">
+                    Automatically converted into concise text for your log
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {mode === 'voice' && (
+            <div className="rounded-2xl border border-[#E2E6E3] bg-[#F6F7F6] p-5 flex flex-col items-center text-center">
+              <p className="text-sm font-medium text-[#141816]">
+                {recording
+                  ? 'Listening to your meal note...'
+                  : 'Tap to record what you ate'}
+              </p>
+              <p className="mt-1 font-mono text-xs text-[#525B56] tabular-nums">
+                {recording
+                  ? formatTimer(recordSeconds)
+                  : 'e.g. "Two scrambled eggs, sourdough toast, black coffee"'}
+              </p>
+
+              <button
+                type="button"
+                onClick={recording ? stopRecording : startRecording}
+                disabled={processing}
+                className={`mt-4 h-16 w-16 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+                  recording
+                    ? 'bg-red-600 text-white hover:bg-red-700'
+                    : 'bg-[#141816] text-[#10B981] hover:bg-[#262C29]'
+                } disabled:opacity-50`}
+                aria-label={recording ? 'Stop recording' : 'Start voice note recording'}
+              >
+                {recording ? (
+                  <Square className="w-6 h-6 fill-current" />
+                ) : (
+                  <Mic className="w-6 h-6" />
+                )}
+              </button>
+              <span className="mt-2.5 text-xs text-[#525B56]">
+                {recording ? 'Tap square to transcribe' : 'Transcribed cleanly to text'}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Processing Indicator */}
+        {processing && (
+          <div className="mt-4 flex items-center gap-2.5 rounded-xl bg-[#ECFDF5] px-4 py-3 text-sm font-medium text-[#059669]">
+            <span className="h-4 w-4 rounded-full border-2 border-[#059669]/30 border-t-[#059669] animate-spin shrink-0" />
+            <span>
+              {mode === 'photo'
+                ? 'Analyzing meal photo...'
+                : 'Transcribing voice note...'}
+            </span>
+          </div>
+        )}
+
+        {/* Saved Text Field (Editable for all modes) */}
+        <div className="mt-5 space-y-2">
+          <div className="flex items-center justify-between">
+            <label
+              htmlFor="meal-log-text"
+              className="text-xs font-semibold text-[#141816]"
+            >
+              Meal Summary (Saved to Log)
+            </label>
+            {aiNote && (
+              <span className="text-xs font-mono text-[#059669] tabular-nums">
+                {aiNote}
+              </span>
+            )}
+          </div>
+          <textarea
+            id="meal-log-text"
+            rows={3}
+            value={logText}
+            onChange={(e) => {
+              setLogText(e.target.value);
+              if (mode === 'text') setInputSource('text');
+            }}
+            placeholder="Describe what you ate, portions, or protein source..."
+            className="w-full rounded-2xl border border-[#E2E6E3] bg-white px-4 py-3 text-[15px] text-[#141816] placeholder:text-[#88928C] focus:border-[#059669] focus:outline-none focus:ring-2 focus:ring-[#059669]/20 resize-none"
+          />
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700"
+          >
+            {error}
+          </div>
+        )}
+
+        <div className="mt-6 flex items-center gap-3">
+          {item.completed && (
+            <button
+              type="button"
+              onClick={handleClear}
+              disabled={saving || processing}
+              className="min-h-[48px] px-4 rounded-2xl border border-[#E2E6E3] text-sm font-medium text-[#525B56] hover:bg-[#EEF1EE] transition-colors whitespace-nowrap"
+            >
+              Clear
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={saving || processing || recording}
+            className="flex-1 min-h-[48px] rounded-2xl bg-[#141816] px-5 text-sm font-semibold text-white flex items-center justify-center gap-2 hover:bg-[#262C29] disabled:opacity-60 transition-all active:scale-[0.98]"
+          >
+            <Check className="w-4 h-4 text-[#10B981]" />
+            <span>{saving ? 'Saving...' : 'Save & Mark Done'}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "PulseTrack",
+  "description": "Mobile-first PWA for daily workout tracking, multimodal nutrition logging, hydration, and AI fitness scoring.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
