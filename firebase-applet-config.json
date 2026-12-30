@@ -3,6 +3,7 @@
   "appId": "1:46687459253:web:1c8e378982642845f6ebfc",
   "apiKey": "AIzaSyCA94NVvnv6IoMwR4wS1gEwmA80AvbjqjQ",
   "authDomain": "striped-diode-2tpdm.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-pulsetrack-ec160990-8ed8-4c6d-a7b0-4a12d735f613",
   "storageBucket": "striped-diode-2tpdm.firebasestorage.app",
   "messagingSenderId": "46687459253",
   "measurementId": "",

@@ -1,12 +1,15 @@
 /// <reference lib="webworker" />
 
-const TRANSFORMERS_CDN_URL =
-  'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.4.0/dist/transformers.web.min.js';
+const TRANSFORMERS_DIST_URL =
+  'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/';
+const TRANSFORMERS_CDN_URL = `${TRANSFORMERS_DIST_URL}transformers.min.js`;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type TransformersModule = {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  AutoModelForImageTextToText: any;
+  AutoModelForImageTextToText?: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  AutoModelForVision2Seq?: any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   AutoProcessor: any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -26,6 +29,9 @@ function loadTransformers(): Promise<TransformersModule> {
     ).then((mod) => {
       mod.env.allowLocalModels = false;
       mod.env.useBrowserCache = true;
+      if (mod.env.backends?.onnx?.wasm) {
+        mod.env.backends.onnx.wasm.wasmPaths = TRANSFORMERS_DIST_URL;
+      }
       return mod;
     }).catch((err) => {
       transformersPromise = null;
@@ -267,7 +273,9 @@ async function getVisionBundle() {
     const caps = await detectCapabilities();
     const tracker = makeProgressTracker('vision');
     visionBundlePromise = (async () => {
-      const { AutoProcessor, AutoModelForImageTextToText } = await loadTransformers();
+      const mod = await loadTransformers();
+      const { AutoProcessor } = mod;
+      const VisionModel = mod.AutoModelForImageTextToText ?? mod.AutoModelForVision2Seq;
       const processor = await AutoProcessor.from_pretrained(VISION_MODEL, {
         progress_callback: tracker.callback,
       });
@@ -276,7 +284,7 @@ async function getVisionBundle() {
       if (caps.device === 'webgpu' && caps.hasShaderF16) {
         try {
           const model = await withTimeout(
-            AutoModelForImageTextToText.from_pretrained(VISION_MODEL, {
+            VisionModel.from_pretrained(VISION_MODEL, {
               dtype: {
                 embed_tokens: 'q4f16',
                 vision_encoder: 'q4f16',
@@ -306,7 +314,7 @@ async function getVisionBundle() {
       }
 
       tracker.notifyInitializing('Switching to compatible WASM engine...');
-      const model = await AutoModelForImageTextToText.from_pretrained(VISION_MODEL, {
+      const model = await VisionModel.from_pretrained(VISION_MODEL, {
         dtype: {
           embed_tokens: 'q8',
           vision_encoder: 'q8',
