@@ -1,6 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { db } from './index.ts';
 import { nutritionTemplates, users, workoutDays, workoutItems } from './schema.ts';
+import { matchNutritionAnimation, matchWorkoutAnimation } from '../lib/animationCatalog.ts';
 
 interface DefaultItem {
   category: 'strength' | 'cardio';
@@ -221,6 +222,7 @@ export async function ensureUserAndDefaults(
               category: item.category,
               name: item.name,
               target: item.target,
+              animationKey: matchWorkoutAnimation(item.name, item.category).key,
               sortOrder: idx,
               isActive: true,
             })),
@@ -242,6 +244,7 @@ export async function ensureUserAndDefaults(
           kind: tpl.kind,
           title: tpl.title,
           subtitle: tpl.subtitle,
+          animationKey: matchNutritionAnimation(tpl.title, tpl.kind).key,
           sortOrder: idx,
           isActive: true,
         })),

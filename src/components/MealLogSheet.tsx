@@ -9,6 +9,14 @@ import {
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import {
+  describeMealImageLocally,
+  getLocalAIState,
+  preloadLocalAI,
+  resizeImageFileToDataUrl,
+  transcribeAudioLocally,
+} from '../lib/localAiClient.ts';
+import { estimateMacrosFromText } from '../lib/nutritionEstimator.ts';
 import type { NutritionItemDTO } from '../shared/types.ts';
 
 type LogMode = 'photo' | 'voice' | 'text';
@@ -17,6 +25,7 @@ interface MealLogSheetProps {
   item: NutritionItemDTO | null;
   date: string;
   onClose: () => void;
+  onOpenAILoader: () => void;
   onSaved: (updated: {
     templateId: number;
     completed: boolean;
@@ -31,6 +40,7 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
   item,
   date,
   onClose,
+  onOpenAILoader,
   onSaved,
 }) => {
   const [mode, setMode] = useState<LogMode>('photo');
@@ -40,10 +50,10 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
 
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [processing, setProcessing] = useState(false);
+  const [processingLabel, setProcessingLabel] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Voice recording state
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -81,6 +91,18 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
 
   if (!item) return null;
 
+  const aiSnapshot = getLocalAIState();
+
+  const applyMacroEstimate = (text: string) => {
+    const clean = text.trim();
+    if (!clean) {
+      setAiNote('');
+      return;
+    }
+    const est = estimateMacrosFromText(clean);
+    setAiNote(est.note);
+  };
+
   const handlePhotoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -91,41 +113,35 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const dataUrl = String(reader.result ?? '');
-      setPhotoPreview(dataUrl);
-      const base64 = dataUrl.split(',')[1];
-      if (!base64) return;
+    setProcessing(true);
+    setProcessingLabel('Resizing photo & analyzing locally...');
+    try {
+      const resizedUrl = await resizeImageFileToDataUrl(file, 512);
+      setPhotoPreview(resizedUrl);
 
-      setProcessing(true);
-      try {
-        const res = await authFetch('/api/ai/analyze-meal-photo', {
-          method: 'POST',
-          body: JSON.stringify({
-            imageBase64: base64,
-            mimeType: file.type,
-            mealTitle: item.title,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not analyze meal photo.');
-        }
-        setLogText(data.description ?? '');
-        setAiNote(data.nutritionNote ?? '');
-        setInputSource('photo');
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Meal photo analysis failed. Try typing instead.',
-        );
-      } finally {
-        setProcessing(false);
+      if (!getLocalAIState().visionReady) {
+        setProcessingLabel('Loading local meal vision model...');
+        void preloadLocalAI();
       }
-    };
-    reader.readAsDataURL(file);
+
+      const caption = await describeMealImageLocally(resizedUrl);
+      if (!caption) {
+        setError('No food description detected. Please type a short note below.');
+      } else {
+        setLogText(caption);
+        applyMacroEstimate(caption);
+        setInputSource('photo');
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `${err.message} You can still type your meal below.`
+          : 'Local meal recognition could not run on this device. Please type your meal below.',
+      );
+    } finally {
+      setProcessing(false);
+      setProcessingLabel('');
+    }
   };
 
   const startRecording = async () => {
@@ -154,43 +170,38 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
         }
         const blob = new Blob(chunksRef.current, { type: mimeType });
         if (blob.size < 400) {
-          setError('Recording was too short. Please hold and speak clearly.');
+          setError('Recording was too short. Please speak clearly and try again.');
           return;
         }
 
-        const reader = new FileReader();
-        reader.onloadend = async () => {
-          const dataUrl = String(reader.result ?? '');
-          const base64 = dataUrl.split(',')[1];
-          if (!base64) return;
-          setProcessing(true);
-          try {
-            const res = await authFetch('/api/ai/transcribe-audio', {
-              method: 'POST',
-              body: JSON.stringify({
-                audioBase64: base64,
-                mimeType,
-              }),
-            });
-            const data = await res.json();
-            if (!res.ok) {
-              throw new Error(data.error || 'Voice transcription failed.');
-            }
-            setLogText((prev) =>
-              prev.trim() ? `${prev.trim()}; ${data.transcript}` : data.transcript,
-            );
+        setProcessing(true);
+        setProcessingLabel(
+          getLocalAIState().voiceReady
+            ? 'Transcribing offline with Whisper...'
+            : 'Preparing local voice model & transcribing...',
+        );
+        try {
+          const transcript = await transcribeAudioLocally(blob);
+          if (!transcript) {
+            setError('No speech detected. Try again or type your meal.');
+          } else {
+            const combined = logText.trim()
+              ? `${logText.trim()}; ${transcript}`
+              : transcript;
+            setLogText(combined);
+            applyMacroEstimate(combined);
             setInputSource('voice');
-          } catch (err) {
-            setError(
-              err instanceof Error
-                ? err.message
-                : 'Unable to transcribe audio. Please try again.',
-            );
-          } finally {
-            setProcessing(false);
           }
-        };
-        reader.readAsDataURL(blob);
+        } catch (err) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'Local voice transcription failed. Please type your meal.',
+          );
+        } finally {
+          setProcessing(false);
+          setProcessingLabel('');
+        }
       };
 
       recorder.start();
@@ -219,6 +230,8 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
       return;
     }
 
+    const finalNote = aiNote.trim() || estimateMacrosFromText(trimmed).note;
+
     setError(null);
     setSaving(true);
     try {
@@ -228,9 +241,9 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
           date,
           templateId: item.id,
           completed: true,
-          inputSource: inputSource,
+          inputSource,
           logText: trimmed,
-          aiNote: aiNote.trim() || null,
+          aiNote: finalNote,
         }),
       });
       const data = await res.json();
@@ -303,7 +316,9 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
 
         <div className="flex items-start justify-between gap-4">
           <div>
-            <p className="text-xs font-medium text-[#059669]">Log Meal · {date}</p>
+            <p className="text-xs font-medium text-[#059669]">
+              Log Meal · {date} · On-device AI
+            </p>
             <h2 className="mt-0.5 font-display text-xl font-bold text-[#141816]">
               {item.title}
             </h2>
@@ -318,8 +333,27 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
           </button>
         </div>
 
+        {/* Inline hint if local model not cached yet */}
+        {((mode === 'photo' && !aiSnapshot.visionReady) ||
+          (mode === 'voice' && !aiSnapshot.voiceReady)) && (
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-xl bg-[#F6F7F6] border border-[#E2E6E3] px-3.5 py-2.5 text-xs text-[#525B56]">
+            <span>
+              {mode === 'photo'
+                ? 'Local meal vision model is not downloaded yet.'
+                : 'Local voice model is not downloaded yet.'}
+            </span>
+            <button
+              type="button"
+              onClick={onOpenAILoader}
+              className="font-semibold text-[#059669] hover:underline whitespace-nowrap shrink-0"
+            >
+              Setup AI
+            </button>
+          </div>
+        )}
+
         {/* Segmented Input Selector */}
-        <div className="mt-5 grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[#EEF1EE]">
+        <div className="mt-4 grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[#EEF1EE]">
           <button
             type="button"
             onClick={() => setMode('photo')}
@@ -401,7 +435,7 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
                     Snap or upload your meal photo
                   </span>
                   <span className="text-xs text-[#525B56]">
-                    Automatically converted into concise text for your log
+                    Analyzed privately inside your browser · editable before saving
                   </span>
                 </button>
               )}
@@ -439,7 +473,9 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
                 )}
               </button>
               <span className="mt-2.5 text-xs text-[#525B56]">
-                {recording ? 'Tap square to transcribe' : 'Transcribed cleanly to text'}
+                {recording
+                  ? 'Tap square to transcribe offline'
+                  : 'Processed locally via Whisper Tiny'}
               </span>
             </div>
           )}
@@ -449,39 +485,48 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
         {processing && (
           <div className="mt-4 flex items-center gap-2.5 rounded-xl bg-[#ECFDF5] px-4 py-3 text-sm font-medium text-[#059669]">
             <span className="h-4 w-4 rounded-full border-2 border-[#059669]/30 border-t-[#059669] animate-spin shrink-0" />
-            <span>
-              {mode === 'photo'
-                ? 'Analyzing meal photo...'
-                : 'Transcribing voice note...'}
-            </span>
+            <span>{processingLabel || 'Processing on your device...'}</span>
           </div>
         )}
 
-        {/* Saved Text Field (Editable for all modes) */}
+        {/* Editable Summary & Macro Estimate */}
         <div className="mt-5 space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <label
               htmlFor="meal-log-text"
               className="text-xs font-semibold text-[#141816]"
             >
-              Meal Summary (Saved to Log)
+              Meal Summary
             </label>
-            {aiNote && (
-              <span className="text-xs font-mono text-[#059669] tabular-nums">
-                {aiNote}
-              </span>
-            )}
+            <button
+              type="button"
+              onClick={() => applyMacroEstimate(logText)}
+              className="text-xs font-medium text-[#059669] hover:underline whitespace-nowrap"
+            >
+              Estimate kcal &amp; protein
+            </button>
           </div>
           <textarea
             id="meal-log-text"
             rows={3}
             value={logText}
             onChange={(e) => {
-              setLogText(e.target.value);
-              if (mode === 'text') setInputSource('text');
+              const val = e.target.value;
+              setLogText(val);
+              if (mode === 'text') {
+                setInputSource('text');
+                applyMacroEstimate(val);
+              }
             }}
             placeholder="Describe what you ate, portions, or protein source..."
             className="w-full rounded-2xl border border-[#E2E6E3] bg-white px-4 py-3 text-[15px] text-[#141816] placeholder:text-[#88928C] focus:border-[#059669] focus:outline-none focus:ring-2 focus:ring-[#059669]/20 resize-none"
+          />
+          <input
+            type="text"
+            value={aiNote}
+            onChange={(e) => setAiNote(e.target.value)}
+            placeholder="Estimated nutrition (e.g. ~480 kcal · ~32g P)"
+            className="w-full min-h-[42px] rounded-xl border border-[#E2E6E3] bg-[#F6F7F6] px-3.5 font-mono text-xs text-[#059669] tabular-nums placeholder:text-[#88928C] focus:border-[#059669] focus:outline-none"
           />
         </div>
 

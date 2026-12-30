@@ -1,31 +1,66 @@
 import React, { useEffect, useState } from 'react';
-import { Pencil, Plus, Trash2, X } from 'lucide-react';
+import {
+  Activity,
+  BarChart3,
+  BookOpen,
+  Cpu,
+  Dumbbell,
+  Pencil,
+  Play,
+  Plus,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Utensils,
+  X,
+} from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import {
+  clearLocalAICache,
+  type LocalAIState,
+} from '../lib/localAiClient.ts';
+import {
+  computeBmi,
+  getBmiCategory,
+  suggestWaterMl,
+} from '../lib/nutritionEstimator.ts';
 import type {
+  GenderOption,
   NutritionItemDTO,
   UserProfile,
   WorkoutDayDTO,
   WorkoutItemDTO,
 } from '../shared/types.ts';
+import type { EditorTab } from './SideDrawer.tsx';
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 interface PlanEditorModalProps {
   open: boolean;
-  initialTab: 'workout' | 'nutrition' | 'profile';
+  initialTab: EditorTab;
   initialDayOfWeek?: number;
+  aiState: LocalAIState;
   onClose: () => void;
   onChanged: () => void;
+  onOpenWalkthrough: () => void;
+  onOpenAILoader: () => void;
+  onOpenQuestionnaire: () => void;
+  onOpenAdminDashboard: () => void;
 }
 
 export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
   open,
   initialTab,
   initialDayOfWeek,
+  aiState,
   onClose,
   onChanged,
+  onOpenWalkthrough,
+  onOpenAILoader,
+  onOpenQuestionnaire,
+  onOpenAdminDashboard,
 }) => {
-  const [tab, setTab] = useState<'workout' | 'nutrition' | 'profile'>(initialTab);
+  const [tab, setTab] = useState<EditorTab>(initialTab);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -53,9 +88,14 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
   const [nutTitle, setNutTitle] = useState('');
   const [nutSubtitle, setNutSubtitle] = useState('');
 
-  // Profile form
+  // Profile & BMI form
   const [displayName, setDisplayName] = useState('');
+  const [gender, setGender] = useState<GenderOption>('male');
   const [waterGoalL, setWaterGoalL] = useState('3.0');
+  const [bmiMode, setBmiMode] = useState<'calc' | 'manual'>('calc');
+  const [weightKg, setWeightKg] = useState('');
+  const [heightCm, setHeightCm] = useState('');
+  const [manualBmi, setManualBmi] = useState('');
 
   const fetchPlans = async () => {
     setLoading(true);
@@ -64,9 +104,15 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
       const res = await authFetch('/api/plans');
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not load plans.');
-      setProfile(data.user);
-      setDisplayName(data.user.displayName ?? '');
-      setWaterGoalL((data.user.waterTargetMl / 1000).toFixed(1));
+      const u = data.user as UserProfile;
+      setProfile(u);
+      setDisplayName(u.displayName ?? '');
+      setGender(u.gender ?? 'male');
+      setWaterGoalL((u.waterTargetMl / 1000).toFixed(1));
+      setWeightKg(u.weightKg ? String(u.weightKg) : '');
+      setHeightCm(u.heightCm ? String(u.heightCm) : '');
+      setManualBmi(u.bmi ? u.bmi.toFixed(1) : '');
+      setBmiMode(u.bmiIsManual ? 'manual' : 'calc');
       setDays(data.workoutDays ?? []);
       setNutrition(data.nutritionTemplates ?? []);
     } catch (err) {
@@ -98,10 +144,32 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
 
   if (!open) return null;
 
-  const showSuccess = (msg: string) => {
+  const showSuccess = (msg: string, ms = 3200) => {
     setNotice(msg);
-    window.setTimeout(() => setNotice(null), 2200);
+    window.setTimeout(() => setNotice(null), ms);
   };
+
+  const parsedWeight = parseFloat(weightKg);
+  const parsedHeight = parseFloat(heightCm);
+  const calculatedBmi =
+    Number.isFinite(parsedWeight) &&
+    parsedWeight >= 20 &&
+    Number.isFinite(parsedHeight) &&
+    parsedHeight >= 80
+      ? computeBmi(parsedWeight, parsedHeight)
+      : null;
+
+  const activePreviewBmi =
+    bmiMode === 'calc'
+      ? calculatedBmi
+      : Number.isFinite(parseFloat(manualBmi))
+        ? Math.round(parseFloat(manualBmi) * 10) / 10
+        : null;
+
+  const suggestedWater =
+    Number.isFinite(parsedWeight) && parsedWeight >= 20
+      ? suggestWaterMl(parsedWeight)
+      : null;
 
   const handleSaveDayMeta = async () => {
     if (!activeDay || !dayTitle.trim()) return;
@@ -271,6 +339,45 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
       setError('Enter a water target between 0.5 L and 10.0 L.');
       return;
     }
+
+    let nextWeight: number | null = null;
+    let nextHeight: number | null = null;
+    let nextBmi: number | null = null;
+    const isManual = bmiMode === 'manual';
+
+    if (isManual) {
+      const mVal = parseFloat(manualBmi);
+      if (manualBmi.trim() && (!Number.isFinite(mVal) || mVal < 10 || mVal > 70)) {
+        setError('Enter a valid BMI between 10 and 70.');
+        return;
+      }
+      nextBmi = manualBmi.trim() ? Math.round(mVal * 10) / 10 : null;
+      if (Number.isFinite(parsedWeight) && parsedWeight >= 20 && parsedWeight <= 400) {
+        nextWeight = parsedWeight;
+      }
+      if (Number.isFinite(parsedHeight) && parsedHeight >= 80 && parsedHeight <= 260) {
+        nextHeight = parsedHeight;
+      }
+    } else {
+      if (weightKg.trim()) {
+        if (!Number.isFinite(parsedWeight) || parsedWeight < 20 || parsedWeight > 400) {
+          setError('Enter a weight between 20 kg and 400 kg.');
+          return;
+        }
+        nextWeight = parsedWeight;
+      }
+      if (heightCm.trim()) {
+        if (!Number.isFinite(parsedHeight) || parsedHeight < 80 || parsedHeight > 260) {
+          setError('Enter a height between 80 cm and 260 cm.');
+          return;
+        }
+        nextHeight = parsedHeight;
+      }
+      if (nextWeight && nextHeight) {
+        nextBmi = computeBmi(nextWeight, nextHeight);
+      }
+    }
+
     setBusy(true);
     setError(null);
     try {
@@ -278,20 +385,43 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
         method: 'PATCH',
         body: JSON.stringify({
           displayName: displayName.trim() || undefined,
+          gender,
           waterTargetMl: Math.round(liters * 1000),
+          weightKg: nextWeight,
+          heightCm: nextHeight,
+          bmi: nextBmi,
+          bmiIsManual: isManual,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update profile.');
       setProfile(data.user);
+      setGender(data.user.gender ?? 'male');
+      setManualBmi(data.user.bmi ? data.user.bmi.toFixed(1) : '');
       onChanged();
-      showSuccess('Profile settings saved');
+      showSuccess('Profile & BMI saved');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed.');
     } finally {
       setBusy(false);
     }
   };
+
+  const handleClearCache = async () => {
+    setBusy(true);
+    await clearLocalAICache();
+    setBusy(false);
+    showSuccess('Local AI cache cleared');
+  };
+
+  const visibleTabs: Array<{ id: EditorTab; label: string }> = [
+    { id: 'workout', label: 'Workout' },
+    { id: 'nutrition', label: 'Nutrition' },
+    { id: 'profile', label: 'Profile' },
+    { id: 'tutorial', label: 'Tutorial' },
+  ];
+
+  const aiReady = aiState.voiceReady && aiState.visionReady;
 
   return (
     <div
@@ -310,7 +440,7 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
                 Profile &amp; Plan Editor
               </h2>
               <p className="text-xs text-[#525B56] mt-0.5">
-                Customize every workout day, exercise card, and nutrition item
+                Customize workouts, nutrition cards, BMI goals, and app guide
               </p>
             </div>
             <button
@@ -323,26 +453,22 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
             </button>
           </div>
 
-          <div className="mt-4 grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[#EEF1EE]">
-            {(['workout', 'nutrition', 'profile'] as const).map((key) => (
+          <div className="mt-4 flex items-center gap-1 p-1 rounded-2xl bg-[#EEF1EE] overflow-x-auto no-scrollbar">
+            {visibleTabs.map((t) => (
               <button
-                key={key}
+                key={t.id}
                 type="button"
                 onClick={() => {
-                  setTab(key);
+                  setTab(t.id);
                   setError(null);
                 }}
-                className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold capitalize transition-colors whitespace-nowrap ${
-                  tab === key
+                className={`flex-1 min-w-[68px] min-h-[40px] px-2.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  tab === t.id
                     ? 'bg-white text-[#141816] shadow-xs'
                     : 'text-[#525B56] hover:text-[#141816]'
                 }`}
               >
-                {key === 'workout'
-                  ? 'Weekly Plan'
-                  : key === 'nutrition'
-                    ? 'Nutrition Cards'
-                    : 'Profile Goals'}
+                {t.label}
               </button>
             ))}
           </div>
@@ -366,11 +492,10 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
 
           {loading ? (
             <div className="py-12 text-center text-sm text-[#525B56]">
-              Loading your plan...
+              Loading your profile...
             </div>
           ) : tab === 'workout' ? (
             <>
-              {/* Day Selector */}
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
                 {days.map((d) => {
                   const active = d.dayOfWeek === selectedDow;
@@ -398,7 +523,6 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
 
               {activeDay && (
                 <>
-                  {/* Day Split Meta */}
                   <div className="rounded-2xl bg-white border border-[#E2E6E3] p-4 space-y-3">
                     <div className="flex items-center justify-between">
                       <h3 className="text-sm font-bold text-[#141816]">
@@ -438,7 +562,6 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
                     </button>
                   </div>
 
-                  {/* Add / Edit Exercise Form */}
                   <form
                     onSubmit={handleSubmitWorkoutItem}
                     className="rounded-2xl bg-white border border-[#E2E6E3] p-4 space-y-3"
@@ -501,7 +624,6 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
                     </div>
                   </form>
 
-                  {/* Existing Items List */}
                   <div className="rounded-2xl bg-white border border-[#E2E6E3] divide-y divide-[#EEF1EE]">
                     {activeDay.items.length === 0 ? (
                       <p className="p-5 text-sm text-[#525B56] text-center">
@@ -667,58 +789,348 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
                 ))}
               </div>
             </>
-          ) : (
-            <form
-              onSubmit={handleSaveProfile}
-              className="rounded-2xl bg-white border border-[#E2E6E3] p-5 space-y-4"
-            >
-              <div>
-                <p className="text-xs font-medium text-[#525B56]">Signed in as</p>
-                <p className="text-sm font-semibold text-[#141816] mt-0.5">
-                  {profile?.email}
-                </p>
-              </div>
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="profile-name"
-                  className="text-xs font-semibold text-[#141816]"
-                >
-                  Display Name
-                </label>
-                <input
-                  id="profile-name"
-                  type="text"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  className="w-full min-h-[46px] rounded-xl border border-[#E2E6E3] px-3.5 text-sm text-[#141816] focus:border-[#059669] focus:outline-none"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="profile-water"
-                  className="text-xs font-semibold text-[#141816]"
-                >
-                  Daily Water Target (Liters)
-                </label>
-                <input
-                  id="profile-water"
-                  type="number"
-                  step="0.1"
-                  min="0.5"
-                  max="10"
-                  value={waterGoalL}
-                  onChange={(e) => setWaterGoalL(e.target.value)}
-                  className="w-full min-h-[46px] rounded-xl border border-[#E2E6E3] px-3.5 font-mono text-sm text-[#141816] tabular-nums focus:border-[#059669] focus:outline-none"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full min-h-[48px] rounded-2xl bg-[#141816] text-sm font-semibold text-white hover:bg-[#262C29] disabled:opacity-60 transition-colors"
+          ) : tab === 'profile' ? (
+            <div className="space-y-4">
+              <form
+                onSubmit={handleSaveProfile}
+                className="rounded-2xl bg-white border border-[#E2E6E3] p-5 space-y-4"
               >
-                Save Profile Goals
-              </button>
-            </form>
+                <div>
+                  <p className="text-xs font-medium text-[#525B56]">Signed in as</p>
+                  <p className="text-sm font-semibold text-[#141816] mt-0.5">
+                    {profile?.email}
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="profile-name"
+                    className="text-xs font-semibold text-[#141816]"
+                  >
+                    Display Name
+                  </label>
+                  <input
+                    id="profile-name"
+                    type="text"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    className="w-full min-h-[46px] rounded-xl border border-[#E2E6E3] px-3.5 text-sm text-[#141816] focus:border-[#059669] focus:outline-none"
+                  />
+                </div>
+
+                {/* Gender */}
+                <div className="space-y-1.5">
+                  <p className="text-xs font-semibold text-[#141816]">
+                    Gender
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {([
+                      { id: 'male', label: 'Male' },
+                      { id: 'female', label: 'Female' },
+                    ] as const).map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => setGender(g.id)}
+                        className={`min-h-[42px] rounded-xl border text-xs font-semibold transition-colors ${
+                          gender === g.id
+                            ? 'bg-[#141816] border-[#141816] text-white'
+                            : 'bg-[#F6F7F6] border-[#E2E6E3] text-[#525B56] hover:text-[#141816]'
+                        }`}
+                      >
+                        {g.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* BMI Section */}
+                <div className="pt-2 border-t border-[#EEF1EE] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="flex items-center gap-1.5 text-sm font-bold text-[#141816]">
+                      <Activity className="w-4 h-4 text-[#059669]" />
+                      <span>Body Mass Index (BMI)</span>
+                    </h3>
+                    {activePreviewBmi && (
+                      <span className="font-mono text-xs font-semibold text-[#059669] tabular-nums">
+                        {activePreviewBmi.toFixed(1)} · {getBmiCategory(activePreviewBmi)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#EEF1EE]">
+                    <button
+                      type="button"
+                      onClick={() => setBmiMode('calc')}
+                      className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                        bmiMode === 'calc'
+                          ? 'bg-white text-[#141816] shadow-xs'
+                          : 'text-[#525B56]'
+                      }`}
+                    >
+                      Calculate (Weight &amp; Height)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBmiMode('manual')}
+                      className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                        bmiMode === 'manual'
+                          ? 'bg-white text-[#141816] shadow-xs'
+                          : 'text-[#525B56]'
+                      }`}
+                    >
+                      Enter BMI Directly
+                    </button>
+                  </div>
+
+                  {bmiMode === 'calc' ? (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="profile-weight"
+                          className="text-xs font-medium text-[#525B56]"
+                        >
+                          Weight (kg)
+                        </label>
+                        <input
+                          id="profile-weight"
+                          type="number"
+                          step="0.1"
+                          min="20"
+                          max="400"
+                          value={weightKg}
+                          onChange={(e) => setWeightKg(e.target.value)}
+                          placeholder="e.g. 72"
+                          className="w-full min-h-[44px] rounded-xl border border-[#E2E6E3] px-3.5 font-mono text-sm text-[#141816] tabular-nums focus:border-[#059669] focus:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="profile-height"
+                          className="text-xs font-medium text-[#525B56]"
+                        >
+                          Height (cm)
+                        </label>
+                        <input
+                          id="profile-height"
+                          type="number"
+                          step="0.5"
+                          min="80"
+                          max="260"
+                          value={heightCm}
+                          onChange={(e) => setHeightCm(e.target.value)}
+                          placeholder="e.g. 176"
+                          className="w-full min-h-[44px] rounded-xl border border-[#E2E6E3] px-3.5 font-mono text-sm text-[#141816] tabular-nums focus:border-[#059669] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="profile-bmi-manual"
+                        className="text-xs font-medium text-[#525B56]"
+                      >
+                        Your BMI
+                      </label>
+                      <input
+                        id="profile-bmi-manual"
+                        type="number"
+                        step="0.1"
+                        min="10"
+                        max="70"
+                        value={manualBmi}
+                        onChange={(e) => setManualBmi(e.target.value)}
+                        placeholder="e.g. 22.8"
+                        className="w-full min-h-[44px] rounded-xl border border-[#E2E6E3] px-3.5 font-mono text-sm text-[#141816] tabular-nums focus:border-[#059669] focus:outline-none"
+                      />
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-[#525B56] leading-relaxed">
+                    Height and weight provide a general BMI estimate used to tailor
+                    your daily fitness score tips and suggested water target.
+                  </p>
+                </div>
+
+                {/* Water Target */}
+                <div className="pt-2 border-t border-[#EEF1EE] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="profile-water"
+                      className="text-xs font-semibold text-[#141816]"
+                    >
+                      Daily Water Target (Liters)
+                    </label>
+                    {suggestedWater && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setWaterGoalL((suggestedWater / 1000).toFixed(1))
+                        }
+                        className="text-xs font-medium text-[#059669] hover:underline whitespace-nowrap"
+                      >
+                        Use suggested {(suggestedWater / 1000).toFixed(1)} L
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="profile-water"
+                    type="number"
+                    step="0.1"
+                    min="0.5"
+                    max="10"
+                    value={waterGoalL}
+                    onChange={(e) => setWaterGoalL(e.target.value)}
+                    className="w-full min-h-[46px] rounded-xl border border-[#E2E6E3] px-3.5 font-mono text-sm text-[#141816] tabular-nums focus:border-[#059669] focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full min-h-[48px] rounded-2xl bg-[#141816] text-sm font-semibold text-white hover:bg-[#262C29] disabled:opacity-60 transition-colors"
+                >
+                  Save Profile &amp; BMI
+                </button>
+              </form>
+
+              {/* Personalize Plan & Owner Admin Shortcuts */}
+              <div className="rounded-2xl bg-white border border-[#E2E6E3] p-5 space-y-3">
+                <h3 className="flex items-center gap-2 text-sm font-bold text-[#141816]">
+                  <Sparkles className="w-4 h-4 text-[#059669]" />
+                  <span>Personalized Plan Setup</span>
+                </h3>
+                <p className="text-xs text-[#525B56] leading-relaxed">
+                  Re-run the quick questionnaire anytime to regenerate your Mon–Sun workout
+                  split and nutrition routine based on your goals and equipment.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenQuestionnaire();
+                    }}
+                    className="min-h-[42px] px-4 rounded-xl bg-[#141816] text-xs font-semibold text-white hover:bg-[#262C29]"
+                  >
+                    Personalize My Plan
+                  </button>
+                  {profile?.isOwner && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenAdminDashboard();
+                      }}
+                      className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-[#ECFDF5] border border-[#059669]/30 text-xs font-semibold text-[#059669] hover:bg-[#D1FAE5]"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Open Admin Dashboard</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Local Browser AI Storage Card */}
+              <div className="rounded-2xl bg-white border border-[#E2E6E3] p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="flex items-center gap-2 text-sm font-bold text-[#141816]">
+                    <Cpu className="w-4 h-4 text-[#059669]" />
+                    <span>Local Browser AI Cache</span>
+                  </h3>
+                  <span className="text-xs font-mono text-[#059669]">
+                    {aiReady ? 'Ready offline' : 'Not cached'}
+                  </span>
+                </div>
+                <p className="text-xs text-[#525B56] leading-relaxed">
+                  Voice transcription (Whisper Tiny) and meal vision (SmolVLM-256M)
+                  run directly on your device with zero cloud API keys.
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenAILoader();
+                    }}
+                    className="min-h-[42px] px-4 rounded-xl bg-[#059669] text-xs font-semibold text-white hover:bg-[#047857]"
+                  >
+                    {aiReady ? 'View AI Status' : 'Enable Local AI'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearCache}
+                    disabled={busy}
+                    className="min-h-[42px] px-4 rounded-xl border border-[#E2E6E3] text-xs font-medium text-[#525B56] hover:bg-[#EEF1EE]"
+                  >
+                    Clear Cache
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="rounded-2xl bg-[#141816] text-white p-5 space-y-3">
+                <div className="flex items-center gap-2.5 text-[#10B981]">
+                  <BookOpen className="w-5 h-5" />
+                  <span className="text-xs font-semibold">App Guide</span>
+                </div>
+                <h3 className="font-display text-lg font-bold">
+                  PulseTrack Walkthrough
+                </h3>
+                <p className="text-sm text-[#B8C2BC] leading-relaxed">
+                  Take a quick 9-step live spotlight tour that points right to
+                  each control inside PulseTrack—date strip, workout, meals,
+                  fitness score, menu, BMI, and customization tools.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenWalkthrough();
+                  }}
+                  className="inline-flex items-center gap-2 min-h-[44px] px-5 rounded-xl bg-[#10B981] text-sm font-bold text-[#141816] hover:bg-[#34D399] transition-colors"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>Start Live Tour</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-2xl bg-white border border-[#E2E6E3] p-4 space-y-1.5">
+                  <Dumbbell className="w-4 h-4 text-[#059669]" />
+                  <h4 className="text-sm font-bold text-[#141816]">Workout Plan</h4>
+                  <p className="text-xs text-[#525B56] leading-relaxed">
+                    Loads today’s split as square cards. Tap any exercise card to
+                    tick it done, or tap again to uncheck it.
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white border border-[#E2E6E3] p-4 space-y-1.5">
+                  <Utensils className="w-4 h-4 text-[#059669]" />
+                  <h4 className="text-sm font-bold text-[#141816]">Nutrition &amp; Water</h4>
+                  <p className="text-xs text-[#525B56] leading-relaxed">
+                    Tap routine cards like High Protein Oats to tick them done,
+                    log meals via photo, voice, or text, and tap to track water.
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white border border-[#E2E6E3] p-4 space-y-1.5">
+                  <BarChart3 className="w-4 h-4 text-[#059669]" />
+                  <h4 className="text-sm font-bold text-[#141816]">Fitness Score</h4>
+                  <p className="text-xs text-[#525B56] leading-relaxed">
+                    Scores Training (45%), Nutrition (35%), and Hydration (20%) out
+                    of 10 with BMI-aware tips and 14-day history.
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white border border-[#E2E6E3] p-4 space-y-1.5">
+                  <Cpu className="w-4 h-4 text-[#059669]" />
+                  <h4 className="text-sm font-bold text-[#141816]">Offline Local AI</h4>
+                  <p className="text-xs text-[#525B56] leading-relaxed">
+                    Once downloaded, Whisper Tiny and SmolVLM-256M stay cached on
+                    your device so you never hit cloud API key limits.
+                  </p>
+                </div>
+              </div>
+            </div>
           )}
         </div>
       </div>

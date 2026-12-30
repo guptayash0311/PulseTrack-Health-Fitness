@@ -34,48 +34,75 @@ export const WorkoutView: React.FC<WorkoutViewProps> = ({
   const doneCount = items.filter((i) => i.completed).length;
   const pct = items.length > 0 ? Math.round((doneCount / items.length) * 100) : 0;
 
-  const renderExerciseCard = (item: WorkoutItemDTO) => {
+  const renderSquareCard = (item: WorkoutItemDTO) => {
     const done = !!item.completed;
+
     return (
       <button
         key={item.id}
         type="button"
         onClick={() => onToggleItem(item)}
-        className={`w-full min-h-[64px] rounded-2xl border px-4 py-3.5 flex items-center justify-between gap-3 text-left transition-all active:scale-[0.985] ${
+        aria-pressed={done}
+        className={`aspect-square w-full rounded-2xl border p-4 flex flex-col justify-between text-left transition-colors active:scale-[0.98] ${
           done
-            ? 'bg-[#ECFDF5] border-[#059669]/35'
-            : 'bg-white border-[#E2E6E3] hover:border-[#141816]/25'
+            ? 'bg-[#ECFDF5] border-[#059669] shadow-xs'
+            : 'bg-white border-[#E2E6E3] hover:border-[#141816]/35'
         }`}
       >
-        <div className="min-w-0">
+        {/* Top Row: Category Icon + Clear Checkbox */}
+        <div className="flex items-start justify-between gap-2 w-full">
+          <span
+            className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${
+              done ? 'bg-[#059669]/15 text-[#059669]' : 'bg-[#EEF1EE] text-[#059669]'
+            }`}
+          >
+            {item.category === 'cardio' ? (
+              <Flame className="w-5 h-5" />
+            ) : (
+              <Dumbbell className="w-5 h-5" />
+            )}
+          </span>
+
+          <span
+            className={`h-7 w-7 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors ${
+              done
+                ? 'bg-[#059669] border-[#059669] text-white'
+                : 'bg-white border-[#CBD3CE]'
+            }`}
+            aria-hidden="true"
+          >
+            {done && <Check className="w-4 h-4 stroke-[3]" />}
+          </span>
+        </div>
+
+        {/* Bottom Content: Name + Target + Status */}
+        <div className="space-y-1 min-w-0">
           <p
-            className={`text-[15px] font-semibold leading-snug ${
-              done ? 'text-[#059669] line-through decoration-[#059669]/50' : 'text-[#141816]'
+            className={`font-display text-[15px] font-bold leading-snug line-clamp-2 ${
+              done
+                ? 'text-[#059669] line-through decoration-[#059669]/50'
+                : 'text-[#141816]'
             }`}
           >
             {item.name}
           </p>
-          <p className="mt-0.5 font-mono text-xs text-[#525B56] tabular-nums">
+          <p className="font-mono text-xs text-[#525B56] tabular-nums truncate">
             {item.target}
           </p>
+          <p
+            className={`text-[11px] font-semibold pt-0.5 ${
+              done ? 'text-[#059669]' : 'text-[#88928C]'
+            }`}
+          >
+            {done ? 'Done' : 'Tap to tick'}
+          </p>
         </div>
-
-        <span
-          className={`h-8 w-8 rounded-full flex items-center justify-center shrink-0 transition-colors ${
-            done
-              ? 'bg-[#059669] text-white animate-check-pop'
-              : 'border-2 border-[#CBD2CD] bg-white text-transparent'
-          }`}
-          aria-hidden="true"
-        >
-          <Check className="w-4 h-4 stroke-[3]" />
-        </span>
       </button>
     );
   };
 
   return (
-    <div className="space-y-6 animate-fade-in pb-10">
+    <div className="space-y-6 pb-10">
       {/* View Sub-Header */}
       <div className="flex items-center justify-between gap-3">
         <button
@@ -107,8 +134,7 @@ export const WorkoutView: React.FC<WorkoutViewProps> = ({
             {workoutDay?.title ?? 'Today’s Workout'}
           </h1>
           <p className="mt-1 text-sm text-[#525B56] tabular-nums">
-            {doneCount} of {items.length} exercises completed
-            {workoutDay?.subtitle ? ` · ${workoutDay.subtitle}` : ''}
+            {doneCount} of {items.length} completed · Tap any card to tick done
           </p>
         </div>
 
@@ -127,8 +153,8 @@ export const WorkoutView: React.FC<WorkoutViewProps> = ({
               {strength.filter((i) => i.completed).length}/{strength.length}
             </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {strength.map(renderExerciseCard)}
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+            {strength.map(renderSquareCard)}
           </div>
         </section>
       )}
@@ -145,8 +171,8 @@ export const WorkoutView: React.FC<WorkoutViewProps> = ({
               {cardio.filter((i) => i.completed).length}/{cardio.length}
             </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {cardio.map(renderExerciseCard)}
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+            {cardio.map(renderSquareCard)}
           </div>
         </section>
       )}

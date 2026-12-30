@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   Activity,
@@ -11,20 +11,34 @@ import {
   ChevronRight,
   Dumbbell,
   Menu,
+  MessageSquarePlus,
   Utensils,
 } from 'lucide-react';
+import { AdminDashboardModal } from './components/AdminDashboardModal.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { DateStrip } from './components/DateStrip.tsx';
+import { FeedbackModal } from './components/FeedbackModal.tsx';
 import { FitnessScoreView } from './components/FitnessScoreView.tsx';
 import { HeroScreen } from './components/HeroScreen.tsx';
+import { LocalAILoader } from './components/LocalAILoader.tsx';
 import { MealLogSheet } from './components/MealLogSheet.tsx';
 import { NutritionView } from './components/NutritionView.tsx';
 import { PlanEditorModal } from './components/PlanEditorModal.tsx';
 import { OfflineIndicator } from './components/PWAInstallButton.tsx';
 import { ProgressRing } from './components/ProgressRing.tsx';
-import { SideDrawer, type AppView } from './components/SideDrawer.tsx';
+import { QuestionnaireModal } from './components/QuestionnaireModal.tsx';
+import { SideDrawer, type AppView, type EditorTab } from './components/SideDrawer.tsx';
+import { WalkthroughModal } from './components/WalkthroughModal.tsx';
 import { WorkoutView } from './components/WorkoutView.tsx';
 import { auth, authFetch, logOut } from './lib/firebase.ts';
+import {
+  getLocalAIState,
+  hasLocalAICacheFlag,
+  preloadLocalAI,
+  subscribeLocalAI,
+  verifyBrowserCachePresent,
+  type LocalAIState,
+} from './lib/localAiClient.ts';
 import type {
   DailyStateResponse,
   FitnessScoreDTO,
@@ -63,19 +77,33 @@ export default function App() {
   );
   const [editorState, setEditorState] = useState<{
     open: boolean;
-    tab: 'workout' | 'nutrition' | 'profile';
+    tab: EditorTab;
     dayOfWeek?: number;
   }>({ open: false, tab: 'workout' });
+
+  // Local AI, Personalization Questionnaire, Walkthrough, Feedback & Admin states
+  const [aiState, setAiState] = useState<LocalAIState>(() => getLocalAIState());
+  const [aiLoaderOpen, setAiLoaderOpen] = useState(false);
+  const [questionnaireOpen, setQuestionnaireOpen] = useState(false);
+  const [walkthroughOpen, setWalkthroughOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
+  const postLoginCheckedRef = useRef<string | null>(null);
 
   const [workoutImgFailed, setWorkoutImgFailed] = useState(false);
   const [nutritionImgFailed, setNutritionImgFailed] = useState(false);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
       setFbUser(user);
       setAuthReady(true);
+      if (!user) postLoginCheckedRef.current = null;
     });
-    return () => unsub();
+    const unsubAI = subscribeLocalAI(setAiState);
+    return () => {
+      unsubAuth();
+      unsubAI();
+    };
   }, []);
 
   const fetchDaily = useCallback(async (dateIso: string) => {
@@ -107,11 +135,74 @@ export default function App() {
     }
   }, [fbUser, selectedDate, fetchDaily]);
 
+  // Trigger post-login Local AI loader -> Questionnaire -> live spotlight Walkthrough for new users
+  useEffect(() => {
+    if (!daily?.user || postLoginCheckedRef.current === daily.user.uid) return;
+    postLoginCheckedRef.current = daily.user.uid;
+    const needsQuestionnaire = !daily.user.questionnaireCompleted;
+    const needsWalkthrough = !daily.user.onboardingCompleted;
+
+    void (async () => {
+      const cached = hasLocalAICacheFlag() || (await verifyBrowserCachePresent());
+      if (cached) {
+        // Silently warm cached browser weights in background with zero modal flash
+        void preloadLocalAI();
+        if (needsQuestionnaire) {
+          setQuestionnaireOpen(true);
+        } else if (needsWalkthrough) {
+          setWalkthroughOpen(true);
+        }
+      } else if (needsQuestionnaire || needsWalkthrough) {
+        // New user: Local AI setup first -> Questionnaire -> Walkthrough
+        setAiLoaderOpen(true);
+      } else if (!aiState.voiceReady && !aiState.visionReady) {
+        // Existing user who hasn't downloaded local AI yet
+        setAiLoaderOpen(true);
+      }
+    })();
+  }, [daily?.user, aiState.voiceReady, aiState.visionReady]);
+
+  const handleCloseAILoader = () => {
+    setAiLoaderOpen(false);
+    if (!daily?.user) return;
+    if (!daily.user.questionnaireCompleted) {
+      setQuestionnaireOpen(true);
+    } else if (!daily.user.onboardingCompleted) {
+      setWalkthroughOpen(true);
+    }
+  };
+
+  const handleQuestionnaireApplied = async () => {
+    setQuestionnaireOpen(false);
+    await fetchDaily(selectedDate);
+    if (daily?.user && !daily.user.onboardingCompleted) {
+      setWalkthroughOpen(true);
+    }
+  };
+
+  const handleQuestionnaireClose = () => {
+    setQuestionnaireOpen(false);
+    if (daily?.user && !daily.user.onboardingCompleted) {
+      setWalkthroughOpen(true);
+    }
+  };
+
+  const handleCompleteWalkthrough = async () => {
+    if (!daily?.user || daily.user.onboardingCompleted) return;
+    setDaily((prev) =>
+      prev ? { ...prev, user: { ...prev.user, onboardingCompleted: true } } : prev,
+    );
+    try {
+      await authFetch('/api/profile/onboarding-complete', { method: 'POST' });
+    } catch (err) {
+      console.error('Could not save walkthrough completion:', err);
+    }
+  };
+
   const handleToggleWorkout = async (item: WorkoutItemDTO) => {
     if (!daily) return;
     const nextDone = !item.completed;
 
-    // Optimistic update
     setDaily((prev) => {
       if (!prev || !prev.workoutDay) return prev;
       return {
@@ -257,6 +348,11 @@ export default function App() {
       await logOut();
       setActiveView('hub');
       setEntryStage('hero');
+      setAiLoaderOpen(false);
+      setQuestionnaireOpen(false);
+      setWalkthroughOpen(false);
+      setFeedbackOpen(false);
+      setAdminOpen(false);
     } catch (err) {
       console.error('Sign out failed:', err);
     }
@@ -270,7 +366,6 @@ export default function App() {
     );
   }
 
-  // Unauthenticated Flow: Hero -> Google Auth
   if (!fbUser) {
     return (
       <>
@@ -284,7 +379,6 @@ export default function App() {
     );
   }
 
-  // Derived Hub Metrics
   const wItems = daily?.workoutDay?.items ?? [];
   const wDone = wItems.filter((i) => i.completed).length;
   const wPct = wItems.length > 0 ? Math.round((wDone / wItems.length) * 100) : 0;
@@ -304,12 +398,12 @@ export default function App() {
 
   return (
     <div className="min-h-dvh bg-[#F6F7F6] text-[#141816] flex flex-col">
-      {/* Compact Sticky Top Bar (56px — well under 15% mobile height cap) */}
       <header className="sticky top-0 z-30 h-14 bg-white/90 backdrop-blur-md border-b border-[#E2E6E3]">
         <div className="mx-auto max-w-5xl h-full px-3 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <button
               type="button"
+              data-tour="menu-button"
               onClick={() => setDrawerOpen(true)}
               className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#141816] hover:bg-[#EEF1EE] transition-colors"
               aria-label="Open menu and plan editor"
@@ -328,19 +422,32 @@ export default function App() {
             </button>
           </div>
 
-          <span className="font-mono text-xs font-medium text-[#525B56] tabular-nums whitespace-nowrap shrink-0">
-            {selectedDate}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="font-mono text-xs font-medium text-[#525B56] tabular-nums whitespace-nowrap">
+              {selectedDate}
+            </span>
+            <button
+              type="button"
+              data-tour="feedback-button"
+              onClick={() => setFeedbackOpen(true)}
+              className="min-h-[40px] min-w-[40px] -mr-1 flex items-center justify-center rounded-xl text-[#525B56] hover:bg-[#EEF1EE] hover:text-[#059669] transition-colors"
+              aria-label="Send feedback or report a bug"
+              title="Feedback & Bug Reports"
+            >
+              <MessageSquarePlus className="w-[18px] h-[18px]" />
+            </button>
+          </div>
         </div>
       </header>
 
-      {/* Main Content Container */}
       <main className="mx-auto w-full max-w-5xl flex-1 px-4 sm:px-6 pt-4 pb-10 space-y-5">
-        <DateStrip
-          selectedDate={selectedDate}
-          todayDate={todayIso}
-          onSelectDate={setSelectedDate}
-        />
+        <div data-tour="date-strip">
+          <DateStrip
+            selectedDate={selectedDate}
+            todayDate={todayIso}
+            onSelectDate={setSelectedDate}
+          />
+        </div>
 
         {bannerError && (
           <div
@@ -365,17 +472,17 @@ export default function App() {
             <div className="px-1">
               <p className="text-xs font-medium text-[#059669]">
                 {selectedDate === todayIso ? 'Today’s Dashboard' : 'Daily Snapshot'}
+                {daily?.user.bmi ? ` · BMI ${daily.user.bmi.toFixed(1)}` : ''}
               </p>
               <h1 className="mt-1 font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#141816]">
                 Ready for your check-in, {firstName}
               </h1>
             </div>
 
-            {/* Primary Two Core Cards: Workout + Nutrition */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Workout Card */}
               <button
                 type="button"
+                data-tour="card-workout"
                 onClick={() => setActiveView('workout')}
                 className="group rounded-3xl bg-white border border-[#E2E6E3] overflow-hidden text-left hover:border-[#141816]/30 transition-all active:scale-[0.985] flex flex-col"
               >
@@ -412,9 +519,9 @@ export default function App() {
                 </div>
               </button>
 
-              {/* Nutrition Card */}
               <button
                 type="button"
+                data-tour="card-nutrition"
                 onClick={() => setActiveView('nutrition')}
                 className="group rounded-3xl bg-white border border-[#E2E6E3] overflow-hidden text-left hover:border-[#141816]/30 transition-all active:scale-[0.985] flex flex-col"
               >
@@ -452,9 +559,9 @@ export default function App() {
               </button>
             </div>
 
-            {/* Third Core Card: Check My Fitness Score */}
             <button
               type="button"
+              data-tour="card-score"
               onClick={() => setActiveView('score')}
               className="group w-full rounded-3xl bg-[#141816] text-white p-6 flex items-center justify-between gap-5 text-left hover:bg-[#1E2421] transition-all active:scale-[0.99]"
             >
@@ -515,6 +622,10 @@ export default function App() {
         ) : (
           <FitnessScoreView
             date={selectedDate}
+            dayOfWeek={daily?.dayOfWeek ?? 1}
+            user={daily?.user ?? null}
+            workoutDay={daily?.workoutDay ?? null}
+            nutritionItems={daily?.nutritionItems ?? []}
             currentScore={daily?.score ?? null}
             onBack={() => setActiveView('hub')}
             onScoreUpdated={handleScoreUpdated}
@@ -522,12 +633,12 @@ export default function App() {
         )}
       </main>
 
-      {/* Left-Side Dashboard Drawer */}
       <SideDrawer
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         user={daily?.user ?? null}
         activeView={activeView}
+        aiState={aiState}
         onNavigate={setActiveView}
         onOpenPlanEditor={(tab) =>
           setEditorState({
@@ -536,24 +647,68 @@ export default function App() {
             dayOfWeek: daily?.dayOfWeek ?? 1,
           })
         }
+        onOpenAILoader={() => setAiLoaderOpen(true)}
+        onOpenFeedback={() => setFeedbackOpen(true)}
+        onOpenQuestionnaire={() => setQuestionnaireOpen(true)}
+        onOpenAdminDashboard={() => setAdminOpen(true)}
         onSignOut={handleSignOut}
       />
 
-      {/* Meal Logging Bottom Sheet (Photo / Voice / Text) */}
       <MealLogSheet
         item={activeMealItem}
         date={selectedDate}
         onClose={() => setActiveMealItem(null)}
+        onOpenAILoader={() => {
+          setActiveMealItem(null);
+          setAiLoaderOpen(true);
+        }}
         onSaved={handleMealSaved}
       />
 
-      {/* Profile & Plan Editor Modal */}
       <PlanEditorModal
         open={editorState.open}
         initialTab={editorState.tab}
         initialDayOfWeek={editorState.dayOfWeek}
+        aiState={aiState}
         onClose={() => setEditorState((prev) => ({ ...prev, open: false }))}
         onChanged={() => void fetchDaily(selectedDate)}
+        onOpenWalkthrough={() => setWalkthroughOpen(true)}
+        onOpenAILoader={() => setAiLoaderOpen(true)}
+        onOpenQuestionnaire={() => setQuestionnaireOpen(true)}
+        onOpenAdminDashboard={() => setAdminOpen(true)}
+      />
+
+      <LocalAILoader
+        open={aiLoaderOpen}
+        aiState={aiState}
+        onStartDownload={() => void preloadLocalAI()}
+        onContinue={handleCloseAILoader}
+      />
+
+      <QuestionnaireModal
+        open={questionnaireOpen}
+        user={daily?.user ?? null}
+        onClose={handleQuestionnaireClose}
+        onApplied={() => void handleQuestionnaireApplied()}
+      />
+
+      <WalkthroughModal
+        open={walkthroughOpen}
+        onClose={() => setWalkthroughOpen(false)}
+        onComplete={() => void handleCompleteWalkthrough()}
+        onSetActiveView={setActiveView}
+        onSetDrawerOpen={setDrawerOpen}
+      />
+
+      <FeedbackModal
+        open={feedbackOpen}
+        pageContext={activeView}
+        onClose={() => setFeedbackOpen(false)}
+      />
+
+      <AdminDashboardModal
+        open={adminOpen}
+        onClose={() => setAdminOpen(false)}
       />
 
       <OfflineIndicator />

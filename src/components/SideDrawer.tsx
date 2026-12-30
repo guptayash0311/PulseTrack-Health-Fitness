@@ -2,25 +2,38 @@ import React from 'react';
 import {
   Activity,
   BarChart3,
+  BookOpen,
+  Cpu,
   Dumbbell,
   Home,
   LogOut,
+  MessageSquarePlus,
+  ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Utensils,
   X,
 } from 'lucide-react';
+import type { LocalAIState } from '../lib/localAiClient.ts';
+import { getBmiCategory } from '../lib/nutritionEstimator.ts';
 import type { UserProfile } from '../shared/types.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 export type AppView = 'hub' | 'workout' | 'nutrition' | 'score';
+export type EditorTab = 'workout' | 'nutrition' | 'profile' | 'tutorial';
 
 interface SideDrawerProps {
   open: boolean;
   onClose: () => void;
   user: UserProfile | null;
   activeView: AppView;
+  aiState: LocalAIState;
   onNavigate: (view: AppView) => void;
-  onOpenPlanEditor: (tab: 'workout' | 'nutrition' | 'profile') => void;
+  onOpenPlanEditor: (tab: EditorTab) => void;
+  onOpenAILoader: () => void;
+  onOpenFeedback: () => void;
+  onOpenQuestionnaire: () => void;
+  onOpenAdminDashboard: () => void;
   onSignOut: () => void;
 }
 
@@ -29,8 +42,13 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   onClose,
   user,
   activeView,
+  aiState,
   onNavigate,
   onOpenPlanEditor,
+  onOpenAILoader,
+  onOpenFeedback,
+  onOpenQuestionnaire,
+  onOpenAdminDashboard,
   onSignOut,
 }) => {
   if (!open) return null;
@@ -42,6 +60,8 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
     { id: 'score', label: 'Fitness Score', icon: <BarChart3 className="w-4 h-4" /> },
   ];
 
+  const aiReady = aiState.voiceReady && aiState.visionReady;
+
   return (
     <div
       className="fixed inset-0 z-50 flex bg-black/45 backdrop-blur-xs animate-fade-in"
@@ -52,7 +72,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
         onClick={(e) => e.stopPropagation()}
         aria-label="PulseTrack menu"
       >
-        <div className="space-y-6 overflow-y-auto">
+        <div className="space-y-5 overflow-y-auto">
           {/* Header */}
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
@@ -97,13 +117,50 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
                 </div>
               </div>
               <div className="mt-3 pt-3 border-t border-[#E2E6E3] flex items-center justify-between text-xs text-[#525B56]">
-                <span>Daily Water Goal</span>
+                <span>Water Goal</span>
                 <span className="font-mono font-semibold text-[#141816] tabular-nums">
                   {(user.waterTargetMl / 1000).toFixed(1)} L
                 </span>
               </div>
+              {user.bmi && (
+                <div className="mt-1.5 flex items-center justify-between text-xs text-[#525B56]">
+                  <span>BMI ({getBmiCategory(user.bmi)})</span>
+                  <span className="font-mono font-semibold text-[#059669] tabular-nums">
+                    {user.bmi.toFixed(1)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
+
+          {/* Local AI Status Shortcut */}
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenAILoader();
+            }}
+            className="w-full rounded-xl border border-[#E2E6E3] bg-white px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#F6F7F6] transition-colors"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Cpu className="w-4 h-4 text-[#059669] shrink-0" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[#141816]">
+                  Local Browser AI
+                </p>
+                <p className="text-[11px] text-[#525B56] truncate">
+                  {aiReady
+                    ? `Ready offline · ${aiState.device?.toUpperCase() ?? 'Local'}`
+                    : aiState.preloadActive
+                      ? aiState.statusMessage
+                      : 'Tap to download for offline AI'}
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-semibold text-[#059669] shrink-0 ml-2">
+              {aiReady ? 'OK' : 'Setup'}
+            </span>
+          </button>
 
           {/* Primary Navigation */}
           <nav className="space-y-1">
@@ -142,6 +199,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             </p>
             <button
               type="button"
+              data-tour="drawer-workout"
               onClick={() => {
                 onClose();
                 onOpenPlanEditor('workout');
@@ -153,6 +211,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             </button>
             <button
               type="button"
+              data-tour="drawer-nutrition"
               onClick={() => {
                 onClose();
                 onOpenPlanEditor('nutrition');
@@ -164,6 +223,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             </button>
             <button
               type="button"
+              data-tour="drawer-profile"
               onClick={() => {
                 onClose();
                 onOpenPlanEditor('profile');
@@ -171,8 +231,55 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
               className="w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-[#141816] hover:bg-[#EEF1EE] transition-colors"
             >
               <Activity className="w-4 h-4 text-[#059669]" />
-              <span>Goals &amp; Profile Settings</span>
+              <span>BMI, Goals &amp; Local AI</span>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenQuestionnaire();
+              }}
+              className="w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-[#141816] hover:bg-[#EEF1EE] transition-colors"
+            >
+              <Sparkles className="w-4 h-4 text-[#059669]" />
+              <span>Retake Plan Questionnaire</span>
+            </button>
+            <button
+              type="button"
+              data-tour="drawer-tutorial"
+              onClick={() => {
+                onClose();
+                onOpenPlanEditor('tutorial');
+              }}
+              className="w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-[#141816] hover:bg-[#EEF1EE] transition-colors"
+            >
+              <BookOpen className="w-4 h-4 text-[#059669]" />
+              <span>Tutorial &amp; Guide</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenFeedback();
+              }}
+              className="w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium text-[#141816] hover:bg-[#EEF1EE] transition-colors"
+            >
+              <MessageSquarePlus className="w-4 h-4 text-[#059669]" />
+              <span>Send Feedback / Report Bug</span>
+            </button>
+            {user?.isOwner && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenAdminDashboard();
+                }}
+                className="w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-semibold text-[#141816] bg-[#ECFDF5] border border-[#059669]/25 hover:bg-[#D1FAE5] transition-colors"
+              >
+                <ShieldCheck className="w-4 h-4 text-[#059669]" />
+                <span>Admin Dashboard</span>
+              </button>
+            )}
           </div>
         </div>
 

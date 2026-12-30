@@ -1,0 +1,383 @@
+/// <reference lib="webworker" />
+
+import {
+  AutoModelForImageTextToText,
+  AutoProcessor,
+  env,
+  pipeline,
+  RawImage,
+} from '@huggingface/transformers';
+
+env.allowLocalModels = false;
+env.useBrowserCache = true;
+
+type DeviceKind = 'webgpu' | 'wasm';
+type ModelStage = 'voice' | 'vision';
+
+const WHISPER_MODEL = 'onnx-community/whisper-tiny.en';
+const VISION_MODEL = 'HuggingFaceTB/SmolVLM-256M-Instruct';
+
+// Expected large ONNX weight files so byte progress stays smooth until all files finish
+const INIT_TIMEOUT_MS = 60_000;
+
+interface DeviceCapabilities {
+  device: DeviceKind;
+  hasShaderF16: boolean;
+}
+
+let cachedCaps: DeviceCapabilities | null = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let transcriberPromise: Promise<any> | null = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let visionBundlePromise: Promise<{ processor: any; model: any; device: DeviceKind }> | null = null;
+
+async function detectCapabilities(): Promise<DeviceCapabilities> {
+  if (cachedCaps) return cachedCaps;
+  try {
+    const gpu = (
+      navigator as unknown as {
+        gpu?: {
+          requestAdapter: () => Promise<{ features?: { has?: (f: string) => boolean } } | null>;
+        };
+      }
+    ).gpu;
+    if (gpu) {
+      const adapter = await gpu.requestAdapter();
+      if (adapter) {
+        const hasShaderF16 = Boolean(adapter.features?.has?.('shader-f16'));
+        cachedCaps = { device: 'webgpu', hasShaderF16 };
+        return cachedCaps;
+      }
+    }
+  } catch {
+    // Fall back to WASM cleanly
+  }
+  cachedCaps = { device: 'wasm', hasShaderF16: false };
+  return cachedCaps;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function shortFileName(file: string): string {
+  const parts = file.split('/');
+  return parts[parts.length - 1] || file;
+}
+
+function makeProgressTracker(stage: ModelStage) {
+  const fileProgress = new Map<string, { loaded: number; total: number; done: boolean }>();
+  let allFilesDownloadedAt = 0;
+
+  const emitProgress = (
+    phase: 'downloading' | 'initializing',
+    pct: number,
+    detail: string,
+    status: string,
+    file: string,
+  ) => {
+    let loaded = 0;
+    let total = 0;
+    for (const v of fileProgress.values()) {
+      loaded += v.loaded;
+      total += v.total;
+    }
+    self.postMessage({
+      type: 'progress',
+      stage,
+      phase,
+      status,
+      detail,
+      file,
+      progress: pct,
+      loadedBytes: loaded,
+      totalBytes: total,
+    });
+  };
+
+  const callback = (info: {
+    status?: string;
+    file?: string;
+    loaded?: number;
+    total?: number;
+    progress?: number;
+  }) => {
+    const status = info.status ?? 'progress';
+    const rawFile = info.file || 'model';
+    const label = shortFileName(rawFile);
+
+    if (status === 'ready') {
+      emitProgress('initializing', 99, 'Finalizing model session...', 'ready', rawFile);
+      return;
+    }
+
+    if (status === 'initiate' || status === 'download') {
+      if (!fileProgress.has(rawFile)) {
+        fileProgress.set(rawFile, { loaded: 0, total: 0, done: false });
+      }
+    }
+
+    if (typeof info.loaded === 'number' && typeof info.total === 'number' && info.total > 0) {
+      fileProgress.set(rawFile, {
+        loaded: info.loaded,
+        total: info.total,
+        done: info.loaded >= info.total,
+      });
+    } else if (status === 'done') {
+      const prev = fileProgress.get(rawFile);
+      fileProgress.set(rawFile, {
+        loaded: prev?.total && prev.total > 0 ? prev.total : 1,
+        total: prev?.total && prev.total > 0 ? prev.total : 1,
+        done: true,
+      });
+    }
+
+    // Only count files that reported real byte sizes when computing percent
+    let loaded = 0;
+    let total = 0;
+    let pendingCount = 0;
+    let hasOnnxFile = false;
+
+    for (const [k, v] of fileProgress.entries()) {
+      if (k.endsWith('.onnx') || k.endsWith('.onnx_data')) hasOnnxFile = true;
+      if (!v.done) pendingCount++;
+      if (v.total > 1) {
+        loaded += v.loaded;
+        total += v.total;
+      }
+    }
+
+    // Cap at 99% while downloading; 100% is reserved for stage-ready after session init
+    const rawPct =
+      total > 0
+        ? Math.round((loaded / total) * 100)
+        : typeof info.progress === 'number'
+          ? Math.round(info.progress)
+          : 0;
+
+    // Never jump to 99% just because tokenizer/config finished before ONNX weights started
+    const maxPct = hasOnnxFile ? 99 : Math.min(rawPct, 12);
+    const pct = Math.min(maxPct, Math.max(0, rawPct));
+
+    if (hasOnnxFile && pendingCount === 0) {
+      if (!allFilesDownloadedAt) allFilesDownloadedAt = Date.now();
+      emitProgress('initializing', 99, 'Initializing engine on device...', 'initializing', rawFile);
+    } else {
+      const isWeight = rawFile.endsWith('.onnx') || rawFile.endsWith('.onnx_data');
+      const detail = isWeight
+        ? `Downloading ${label}`
+        : `Loading config (${label})`;
+      emitProgress('downloading', pct, detail, status, rawFile);
+    }
+  };
+
+  return {
+    callback,
+    notifyInitializing(detail: string) {
+      emitProgress('initializing', 99, detail, 'initializing', '');
+    },
+    resetForFallback() {
+      fileProgress.clear();
+      allFilesDownloadedAt = 0;
+    },
+  };
+}
+
+async function getTranscriber() {
+  if (!transcriberPromise) {
+    const caps = await detectCapabilities();
+    const tracker = makeProgressTracker('voice');
+    transcriberPromise = (async () => {
+      if (caps.device === 'webgpu' && caps.hasShaderF16) {
+        try {
+          const model = await withTimeout(
+            pipeline('automatic-speech-recognition', WHISPER_MODEL, {
+              device: 'webgpu',
+              dtype: 'fp16',
+              progress_callback: tracker.callback,
+            }),
+            INIT_TIMEOUT_MS,
+            'Whisper WebGPU init',
+          );
+          return { model, device: 'webgpu' as DeviceKind };
+        } catch {
+          // Fall through to universal WASM q8 (~41 MB)
+          tracker.resetForFallback();
+          cachedCaps = { device: 'wasm', hasShaderF16: false };
+          self.postMessage({ type: 'device', device: 'wasm' });
+        }
+      }
+
+      tracker.notifyInitializing('Loading voice model (WASM q8)...');
+      const model = await pipeline('automatic-speech-recognition', WHISPER_MODEL, {
+        device: 'wasm',
+        dtype: 'q8',
+        progress_callback: tracker.callback,
+      });
+      return { model, device: 'wasm' as DeviceKind };
+    })().catch((err) => {
+      transcriberPromise = null;
+      throw err;
+    });
+  }
+  return transcriberPromise;
+}
+
+async function getVisionBundle() {
+  if (!visionBundlePromise) {
+    const caps = await detectCapabilities();
+    const tracker = makeProgressTracker('vision');
+    visionBundlePromise = (async () => {
+      const processor = await AutoProcessor.from_pretrained(VISION_MODEL, {
+        progress_callback: tracker.callback,
+      });
+
+      // Prefer compact q4f16 on WebGPU with shader-f16 (~189 MB total vs 387 MB previously)
+      if (caps.device === 'webgpu' && caps.hasShaderF16) {
+        try {
+          const model = await withTimeout(
+            AutoModelForImageTextToText.from_pretrained(VISION_MODEL, {
+              dtype: {
+                embed_tokens: 'q4f16',
+                vision_encoder: 'q4f16',
+                decoder_model_merged: 'q4f16',
+              },
+              device: 'webgpu',
+              progress_callback: (info: {
+                status?: string;
+                file?: string;
+                loaded?: number;
+                total?: number;
+                progress?: number;
+              }) => {
+                tracker.callback(info);
+              },
+            }),
+            INIT_TIMEOUT_MS,
+            'SmolVLM WebGPU init',
+          );
+          return { processor, model, device: 'webgpu' as DeviceKind };
+        } catch {
+          // Fallback cleanly to WASM q8 if WebGPU shader compilation fails or stalls
+          tracker.resetForFallback();
+          cachedCaps = { device: 'wasm', hasShaderF16: false };
+          self.postMessage({ type: 'device', device: 'wasm' });
+        }
+      }
+
+      tracker.notifyInitializing('Switching to compatible WASM engine...');
+      const model = await AutoModelForImageTextToText.from_pretrained(VISION_MODEL, {
+        dtype: {
+          embed_tokens: 'q8',
+          vision_encoder: 'q8',
+          decoder_model_merged: 'q8',
+        },
+        device: 'wasm',
+        progress_callback: tracker.callback,
+      });
+
+      return { processor, model, device: 'wasm' as DeviceKind };
+    })().catch((err) => {
+      visionBundlePromise = null;
+      throw err;
+    });
+  }
+  return visionBundlePromise;
+}
+
+type WorkerRequest =
+  | { id: string; action: 'preload'; loadVision?: boolean; loadVoice?: boolean }
+  | { id: string; action: 'transcribe'; audio: Float32Array }
+  | { id: string; action: 'describe-image'; imageDataUrl: string };
+
+self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
+  const msg = event.data;
+  try {
+    if (msg.action === 'preload') {
+      const caps = await detectCapabilities();
+      const effectiveDevice: DeviceKind =
+        caps.device === 'webgpu' && caps.hasShaderF16 ? 'webgpu' : 'wasm';
+      self.postMessage({ type: 'device', device: effectiveDevice });
+
+      let finalDevice = effectiveDevice;
+
+      if (msg.loadVoice !== false) {
+        const voice = await getTranscriber();
+        finalDevice = voice.device;
+        self.postMessage({ type: 'stage-ready', stage: 'voice', device: voice.device });
+      }
+      if (msg.loadVision !== false) {
+        const vision = await getVisionBundle();
+        finalDevice = vision.device;
+        self.postMessage({ type: 'stage-ready', stage: 'vision', device: vision.device });
+      }
+
+      self.postMessage({ id: msg.id, type: 'result', data: { ready: true, device: finalDevice } });
+      return;
+    }
+
+    if (msg.action === 'transcribe') {
+      const { model: transcriber } = await getTranscriber();
+      const output = await transcriber(msg.audio, {
+        chunk_length_s: 30,
+        stride_length_s: 5,
+      });
+      const text = Array.isArray(output)
+        ? output.map((o) => o?.text ?? '').join(' ').trim()
+        : String(output?.text ?? '').trim();
+      self.postMessage({ id: msg.id, type: 'result', data: { text } });
+      return;
+    }
+
+    if (msg.action === 'describe-image') {
+      const { processor, model } = await getVisionBundle();
+      const image = await RawImage.fromURL(msg.imageDataUrl);
+      const messages = [
+        {
+          role: 'user',
+          content: [
+            { type: 'image' },
+            {
+              type: 'text',
+              text: 'List the foods visible on this plate in one short sentence. No extra commentary.',
+            },
+          ],
+        },
+      ];
+      const prompt = processor.apply_chat_template(messages, {
+        add_generation_prompt: true,
+      });
+      const inputs = await processor(prompt, [image]);
+      const generatedIds = await model.generate({
+        ...inputs,
+        max_new_tokens: 48,
+        do_sample: false,
+      });
+      const inputLen = inputs.input_ids.dims.at(-1) ?? 0;
+      const decoded = processor.batch_decode(generatedIds.slice(null, [inputLen, null]), {
+        skip_special_tokens: true,
+      });
+      const caption = String(decoded?.[0] ?? '').trim();
+      self.postMessage({ id: msg.id, type: 'result', data: { caption } });
+      return;
+    }
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Local AI task failed on this device.';
+    self.postMessage({ id: msg.id, type: 'error', error: message });
+  }
+});

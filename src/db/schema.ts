@@ -18,6 +18,18 @@ export const users = pgTable('users', {
   displayName: text('display_name'),
   photoUrl: text('photo_url'),
   waterTargetMl: integer('water_target_ml').notNull().default(3000),
+  weightKg: real('weight_kg'),
+  heightCm: real('height_cm'),
+  bmi: real('bmi'),
+  bmiIsManual: boolean('bmi_is_manual').notNull().default(false),
+  gender: text('gender'), // 'male' | 'female'
+  fitnessGoal: text('fitness_goal'), // 'fat_loss' | 'muscle_gain' | 'strength' | 'endurance' | 'general_fitness'
+  experienceLevel: text('experience_level'), // 'beginner' | 'intermediate' | 'advanced'
+  daysPerWeek: integer('days_per_week'),
+  equipment: text('equipment'), // 'full_gym' | 'home_dumbbells' | 'bodyweight'
+  dietPreference: text('diet_preference'), // 'veg' | 'non_veg' | 'eggetarian' | 'vegan'
+  questionnaireCompleted: boolean('questionnaire_completed').notNull().default(false),
+  onboardingCompleted: boolean('onboarding_completed').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -50,6 +62,7 @@ export const workoutItems = pgTable('workout_items', {
   category: text('category').notNull(), // 'strength' | 'cardio'
   name: text('name').notNull(),
   target: text('target').notNull(),
+  animationKey: text('animation_key').notNull().default('default_strength'),
   sortOrder: integer('sort_order').notNull().default(0),
   isActive: boolean('is_active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -63,6 +76,7 @@ export const nutritionTemplates = pgTable('nutrition_templates', {
   kind: text('kind').notNull(), // 'routine' | 'meal' | 'water'
   title: text('title').notNull(),
   subtitle: text('subtitle'),
+  animationKey: text('animation_key').notNull().default('default_nutrition'),
   sortOrder: integer('sort_order').notNull().default(0),
   isActive: boolean('is_active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -140,6 +154,25 @@ export const dailyFitnessScores = pgTable(
   ],
 );
 
+export const feedbackReports = pgTable('feedback_reports', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  userEmail: text('user_email').notNull(),
+  userName: text('user_name'),
+  type: text('type').notNull(), // 'suggestion' | 'bug' | 'feature'
+  category: text('category').notNull(), // 'workout' | 'nutrition' | 'water' | 'fitness_score' | 'local_ai' | 'animations' | 'profile' | 'ui_ux' | 'performance' | 'other'
+  severity: text('severity'), // 'low' | 'medium' | 'high' | null
+  title: text('title').notNull(),
+  description: text('description').notNull(),
+  pageContext: text('page_context'),
+  status: text('status').notNull().default('open'), // 'open' | 'in_review' | 'planned' | 'resolved'
+  adminNote: text('admin_note'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   workoutDays: many(workoutDays),
   workoutItems: many(workoutItems),
@@ -147,6 +180,7 @@ export const usersRelations = relations(users, ({ many }) => ({
   dailyWorkoutLogs: many(dailyWorkoutLogs),
   dailyNutritionLogs: many(dailyNutritionLogs),
   dailyFitnessScores: many(dailyFitnessScores),
+  feedbackReports: many(feedbackReports),
 }));
 
 export const workoutDaysRelations = relations(workoutDays, ({ one, many }) => ({
@@ -171,3 +205,10 @@ export const nutritionTemplatesRelations = relations(
     }),
   }),
 );
+
+export const feedbackReportsRelations = relations(feedbackReports, ({ one }) => ({
+  user: one(users, {
+    fields: [feedbackReports.userId],
+    references: [users.id],
+  }),
+}));

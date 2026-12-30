@@ -7,11 +7,21 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import type { FitnessScoreDTO } from '../shared/types.ts';
+import { evaluateDailyScoreLocally } from '../lib/localScoreEngine.ts';
+import type {
+  FitnessScoreDTO,
+  NutritionItemDTO,
+  UserProfile,
+  WorkoutDayDTO,
+} from '../shared/types.ts';
 import { ProgressRing } from './ProgressRing.tsx';
 
 interface FitnessScoreViewProps {
   date: string;
+  dayOfWeek: number;
+  user: UserProfile | null;
+  workoutDay: WorkoutDayDTO | null;
+  nutritionItems: NutritionItemDTO[];
   currentScore: FitnessScoreDTO | null;
   onBack: () => void;
   onScoreUpdated: (score: FitnessScoreDTO) => void;
@@ -19,6 +29,10 @@ interface FitnessScoreViewProps {
 
 export const FitnessScoreView: React.FC<FitnessScoreViewProps> = ({
   date,
+  dayOfWeek,
+  user,
+  workoutDay,
+  nutritionItems,
   currentScore,
   onBack,
   onScoreUpdated,
@@ -44,16 +58,35 @@ export const FitnessScoreView: React.FC<FitnessScoreViewProps> = ({
   }, [currentScore?.evaluatedAt]);
 
   const handleEvaluate = async () => {
+    if (!user) return;
     setEvaluating(true);
     setError(null);
     try {
-      const res = await authFetch('/api/ai/fitness-score', {
+      // Compute score instantly on-device (zero cloud AI API calls)
+      const localResult = evaluateDailyScoreLocally({
+        date,
+        dayOfWeek,
+        user,
+        workoutDay,
+        nutritionItems,
+      });
+
+      const res = await authFetch('/api/scores', {
         method: 'POST',
-        body: JSON.stringify({ date }),
+        body: JSON.stringify({
+          date: localResult.date,
+          score: localResult.score,
+          workoutScore: localResult.workoutScore,
+          nutritionScore: localResult.nutritionScore,
+          hydrationScore: localResult.hydrationScore,
+          verdict: localResult.verdict,
+          tips: localResult.tips,
+          compactContext: localResult.compactContext,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Could not evaluate fitness score.');
+        throw new Error(data.error || 'Could not save fitness score.');
       }
       onScoreUpdated(data.score);
       void loadHistory();
@@ -61,7 +94,7 @@ export const FitnessScoreView: React.FC<FitnessScoreViewProps> = ({
       setError(
         err instanceof Error
           ? err.message
-          : 'Fitness score evaluation failed. Please try again.',
+          : 'Fitness score calculation failed. Please try again.',
       );
     } finally {
       setEvaluating(false);
@@ -107,7 +140,7 @@ export const FitnessScoreView: React.FC<FitnessScoreViewProps> = ({
         <div className="flex items-center justify-between gap-4">
           <div>
             <p className="text-xs font-medium text-[#10B981]">
-              Daily Fitness Score
+              Daily Fitness Score · On-Device
             </p>
             <h1 className="mt-1 font-display text-2xl font-bold tracking-tight">
               {currentScore ? 'Your Day Evaluated' : 'Ready to Score Today'}
@@ -115,7 +148,7 @@ export const FitnessScoreView: React.FC<FitnessScoreViewProps> = ({
             <p className="mt-1.5 text-sm text-[#B8C2BC] leading-relaxed">
               {currentScore
                 ? currentScore.verdict
-                : 'Pulls your workouts, meals, and water logs into a compact summary to score your day out of 10.'}
+                : 'Scores your workouts, nutrition check-ins, hydration, and BMI profile locally with zero cloud API usage.'}
             </p>
           </div>
 
@@ -139,7 +172,7 @@ export const FitnessScoreView: React.FC<FitnessScoreViewProps> = ({
           <RefreshCw className={`w-4 h-4 ${evaluating ? 'animate-spin' : ''}`} />
           <span>
             {evaluating
-              ? 'Evaluating compact daily logs...'
+              ? 'Saving today’s score...'
               : currentScore
                 ? 'Re-Evaluate Today’s Score'
                 : 'Calculate My Fitness Score'}
@@ -186,7 +219,7 @@ export const FitnessScoreView: React.FC<FitnessScoreViewProps> = ({
         </div>
       )}
 
-      {/* Collapsible Token-Optimized Context Preview */}
+      {/* Collapsible Compact Context Preview */}
       {currentScore && (
         <div className="rounded-2xl bg-white border border-[#E2E6E3] overflow-hidden">
           <button
@@ -194,7 +227,7 @@ export const FitnessScoreView: React.FC<FitnessScoreViewProps> = ({
             onClick={() => setShowContext((s) => !s)}
             className="w-full min-h-[48px] px-4 flex items-center justify-between text-xs font-semibold text-[#525B56] hover:bg-[#F6F7F6] transition-colors"
           >
-            <span>View normalized compact context sent for scoring</span>
+            <span>View compact daily summary used for scoring</span>
             {showContext ? (
               <ChevronUp className="w-4 h-4" />
             ) : (

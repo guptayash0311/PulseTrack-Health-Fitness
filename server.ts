@@ -1,8 +1,9 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, count, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
@@ -10,19 +11,22 @@ import {
   dailyFitnessScores,
   dailyNutritionLogs,
   dailyWorkoutLogs,
+  feedbackReports,
   nutritionTemplates,
   users,
   workoutDays,
   workoutItems,
 } from './src/db/schema.ts';
 import { ensureUserAndDefaults } from './src/db/seedDefaults.ts';
-import { ai, audioAi } from './src/lib/gemini.ts';
+import { matchNutritionAnimation, matchWorkoutAnimation } from './src/lib/animationCatalog.ts';
+import { generatePersonalizedPlan } from './src/lib/planGenerator.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const OWNER_EMAIL = 'guptayash0311@gmail.com';
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
@@ -30,56 +34,31 @@ function todayIso(): string {
 
 function getDayOfWeekFromIso(dateStr: string): number {
   const parsed = new Date(`${dateStr}T12:00:00Z`);
-  return parsed.getUTCDay(); // 0=Sun..6=Sat
+  return parsed.getUTCDay();
 }
 
-function dayLabel(dow: number): string {
-  return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][dow] ?? 'Day';
-}
-
-function buildCompactContext(params: {
-  date: string;
-  dayOfWeek: number;
-  workoutTitle: string;
-  isRestDay: boolean;
-  strengthDone: string[];
-  strengthMissed: string[];
-  cardioDone: string[];
-  cardioMissed: string[];
-  routinesDone: string[];
-  routinesMissed: string[];
-  mealsLogged: Array<{ title: string; text: string; note?: string | null }>;
-  mealsMissed: string[];
-  waterMl: number;
-  waterTargetMl: number;
-}): string {
-  const lines: string[] = [
-    `D:${params.date}(${dayLabel(params.dayOfWeek)})`,
-    `SPLIT:${params.workoutTitle}${params.isRestDay ? '[REST]' : ''}`,
-    `STR:${params.strengthDone.length}/${params.strengthDone.length + params.strengthMissed.length}` +
-      (params.strengthDone.length ? ` done[${params.strengthDone.join(',')}]` : '') +
-      (params.strengthMissed.length ? ` miss[${params.strengthMissed.join(',')}]` : ''),
-    `CRD:${params.cardioDone.length}/${params.cardioDone.length + params.cardioMissed.length}` +
-      (params.cardioDone.length ? ` done[${params.cardioDone.join(',')}]` : '') +
-      (params.cardioMissed.length ? ` miss[${params.cardioMissed.join(',')}]` : ''),
-    `RTN:${params.routinesDone.length}/${params.routinesDone.length + params.routinesMissed.length}` +
-      (params.routinesDone.length ? ` done[${params.routinesDone.join(',')}]` : '') +
-      (params.routinesMissed.length ? ` miss[${params.routinesMissed.join(',')}]` : ''),
-    `H2O:${(params.waterMl / 1000).toFixed(2)}/${(params.waterTargetMl / 1000).toFixed(2)}L`,
-  ];
-
-  if (params.mealsLogged.length > 0) {
-    for (const m of params.mealsLogged) {
-      const compactText = m.text.replace(/\s+/g, ' ').trim().slice(0, 140);
-      const compactNote = m.note ? `(${m.note.trim().slice(0, 48)})` : '';
-      lines.push(`MEAL:${m.title}=${compactText}${compactNote}`);
-    }
-  }
-  if (params.mealsMissed.length > 0) {
-    lines.push(`MEAL_MISS:[${params.mealsMissed.join(',')}]`);
-  }
-
-  return lines.join('\n');
+function serializeUser(u: typeof users.$inferSelect) {
+  return {
+    id: u.id,
+    uid: u.uid,
+    email: u.email,
+    displayName: u.displayName,
+    photoUrl: u.photoUrl,
+    waterTargetMl: u.waterTargetMl,
+    weightKg: u.weightKg ?? null,
+    heightCm: u.heightCm ?? null,
+    bmi: u.bmi ?? null,
+    bmiIsManual: u.bmiIsManual ?? false,
+    gender: u.gender === 'female' ? 'female' : u.gender ? 'male' : null,
+    fitnessGoal: u.fitnessGoal ?? null,
+    experienceLevel: u.experienceLevel ?? null,
+    daysPerWeek: u.daysPerWeek ?? null,
+    equipment: u.equipment ?? null,
+    dietPreference: u.dietPreference ?? null,
+    questionnaireCompleted: u.questionnaireCompleted ?? false,
+    onboardingCompleted: u.onboardingCompleted ?? false,
+    isOwner: u.email.toLowerCase() === OWNER_EMAIL,
+  };
 }
 
 async function resolveUser(req: AuthRequest) {
@@ -93,7 +72,7 @@ async function resolveUser(req: AuthRequest) {
 }
 
 const app = express();
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '4mb' }));
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
@@ -150,6 +129,7 @@ app.get('/api/daily', requireAuth, async (req: AuthRequest, res) => {
             category: item.category === 'cardio' ? 'cardio' : 'strength',
             name: item.name,
             target: item.target,
+            animationKey: item.animationKey || matchWorkoutAnimation(item.name, item.category === 'cardio' ? 'cardio' : 'strength').key,
             sortOrder: item.sortOrder,
             isActive: item.isActive,
             completed: log?.completed ?? false,
@@ -183,6 +163,7 @@ app.get('/api/daily', requireAuth, async (req: AuthRequest, res) => {
         kind: tpl.kind as 'routine' | 'meal' | 'water',
         title: tpl.title,
         subtitle: tpl.subtitle,
+        animationKey: tpl.animationKey || matchNutritionAnimation(tpl.title, tpl.kind as 'routine' | 'meal' | 'water').key,
         sortOrder: tpl.sortOrder,
         isActive: tpl.isActive,
         completed: log?.completed ?? false,
@@ -220,14 +201,7 @@ app.get('/api/daily', requireAuth, async (req: AuthRequest, res) => {
     res.json({
       date,
       dayOfWeek: dow,
-      user: {
-        id: user.id,
-        uid: user.uid,
-        email: user.email,
-        displayName: user.displayName,
-        photoUrl: user.photoUrl,
-        waterTargetMl: user.waterTargetMl,
-      },
+      user: serializeUser(user),
       workoutDay: workoutDayDto,
       nutritionItems,
       score,
@@ -428,21 +402,13 @@ app.get('/api/plans', requireAuth, async (req: AuthRequest, res) => {
       )
       .orderBy(asc(nutritionTemplates.sortOrder), asc(nutritionTemplates.id));
 
-    // Order Monday (1) through Sunday (0)
     const monToSun = [1, 2, 3, 4, 5, 6, 0];
     const sortedDays = [...days].sort(
       (a, b) => monToSun.indexOf(a.dayOfWeek) - monToSun.indexOf(b.dayOfWeek),
     );
 
     res.json({
-      user: {
-        id: user.id,
-        uid: user.uid,
-        email: user.email,
-        displayName: user.displayName,
-        photoUrl: user.photoUrl,
-        waterTargetMl: user.waterTargetMl,
-      },
+      user: serializeUser(user),
       workoutDays: sortedDays.map((d) => ({
         id: d.id,
         dayOfWeek: d.dayOfWeek,
@@ -455,6 +421,7 @@ app.get('/api/plans', requireAuth, async (req: AuthRequest, res) => {
           category: item.category === 'cardio' ? 'cardio' : 'strength',
           name: item.name,
           target: item.target,
+          animationKey: item.animationKey || matchWorkoutAnimation(item.name, item.category === 'cardio' ? 'cardio' : 'strength').key,
           sortOrder: item.sortOrder,
           isActive: item.isActive,
         })),
@@ -464,6 +431,7 @@ app.get('/api/plans', requireAuth, async (req: AuthRequest, res) => {
         kind: t.kind as 'routine' | 'meal' | 'water',
         title: t.title,
         subtitle: t.subtitle,
+        animationKey: t.animationKey || matchNutritionAnimation(t.title, t.kind as 'routine' | 'meal' | 'water').key,
         sortOrder: t.sortOrder,
         isActive: t.isActive,
       })),
@@ -477,41 +445,206 @@ app.get('/api/plans', requireAuth, async (req: AuthRequest, res) => {
 const updateProfileSchema = z.object({
   displayName: z.string().trim().min(1).max(80).optional(),
   waterTargetMl: z.number().int().min(500).max(10000),
+  weightKg: z.number().min(20).max(400).nullable().optional(),
+  heightCm: z.number().min(80).max(260).nullable().optional(),
+  bmi: z.number().min(10).max(70).nullable().optional(),
+  bmiIsManual: z.boolean().optional(),
+  gender: z.enum(['male', 'female']).nullable().optional(),
 });
 
 app.patch('/api/profile', requireAuth, async (req: AuthRequest, res) => {
   try {
     const parsed = updateProfileSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid profile settings.' });
+      res.status(400).json({ error: 'Please check your profile, BMI, and water values.' });
       return;
     }
 
     const user = await resolveUser(req);
+    const { displayName, waterTargetMl, weightKg, heightCm, bmi, bmiIsManual, gender } =
+      parsed.data;
+
+    let computedBmi: number | null = bmi !== undefined ? bmi : user.bmi;
+    const isManual = bmiIsManual ?? user.bmiIsManual;
+
+    if (!isManual && weightKg && heightCm) {
+      const hM = heightCm / 100;
+      computedBmi = Math.round((weightKg / (hM * hM)) * 10) / 10;
+    }
+
     const updated = await db
       .update(users)
       .set({
-        ...(parsed.data.displayName ? { displayName: parsed.data.displayName } : {}),
-        waterTargetMl: parsed.data.waterTargetMl,
+        ...(displayName ? { displayName } : {}),
+        waterTargetMl,
+        ...(weightKg !== undefined ? { weightKg } : {}),
+        ...(heightCm !== undefined ? { heightCm } : {}),
+        ...(gender !== undefined ? { gender } : {}),
+        bmi: computedBmi,
+        bmiIsManual: isManual,
         updatedAt: new Date(),
       })
       .where(eq(users.id, user.id))
       .returning();
 
-    const row = updated[0];
-    res.json({
-      user: {
-        id: row.id,
-        uid: row.uid,
-        email: row.email,
-        displayName: row.displayName,
-        photoUrl: row.photoUrl,
-        waterTargetMl: row.waterTargetMl,
-      },
-    });
+    res.json({ user: serializeUser(updated[0]) });
   } catch (error) {
     console.error('PATCH /api/profile failed:', error);
     res.status(500).json({ error: 'Failed to update profile.' });
+  }
+});
+
+app.post('/api/profile/onboarding-complete', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveUser(req);
+    const updated = await db
+      .update(users)
+      .set({ onboardingCompleted: true, updatedAt: new Date() })
+      .where(eq(users.id, user.id))
+      .returning();
+    res.json({ ok: true, user: serializeUser(updated[0]) });
+  } catch (error) {
+    console.error('POST /api/profile/onboarding-complete failed:', error);
+    res.status(500).json({ error: 'Failed to save walkthrough status.' });
+  }
+});
+
+const questionnaireSchema = z.object({
+  gender: z.enum(['male', 'female']),
+  fitnessGoal: z.enum(['fat_loss', 'muscle_gain', 'strength', 'endurance', 'general_fitness']),
+  experienceLevel: z.enum(['beginner', 'intermediate', 'advanced']),
+  daysPerWeek: z.number().int().min(3).max(6),
+  equipment: z.enum(['full_gym', 'home_dumbbells', 'bodyweight']),
+  dietPreference: z.enum(['veg', 'non_veg', 'eggetarian', 'vegan']),
+  weightKg: z.number().min(20).max(400).nullable().optional(),
+  heightCm: z.number().min(80).max(260).nullable().optional(),
+  manualBmi: z.number().min(10).max(70).nullable().optional(),
+  bmiIsManual: z.boolean().optional(),
+});
+
+app.post('/api/onboarding/questionnaire', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const parsed = questionnaireSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please complete all questionnaire selections.' });
+      return;
+    }
+
+    const user = await resolveUser(req);
+    const data = parsed.data;
+    const plan = generatePersonalizedPlan({
+      gender: data.gender,
+      fitnessGoal: data.fitnessGoal,
+      experienceLevel: data.experienceLevel,
+      daysPerWeek: data.daysPerWeek,
+      equipment: data.equipment,
+      dietPreference: data.dietPreference,
+      weightKg: data.weightKg ?? null,
+      heightCm: data.heightCm ?? null,
+      manualBmi: data.manualBmi ?? null,
+      bmiIsManual: data.bmiIsManual ?? false,
+    });
+
+    const updatedUsers = await db
+      .update(users)
+      .set({
+        gender: data.gender,
+        fitnessGoal: data.fitnessGoal,
+        experienceLevel: data.experienceLevel,
+        daysPerWeek: data.daysPerWeek,
+        equipment: data.equipment,
+        dietPreference: data.dietPreference,
+        weightKg: data.weightKg ?? user.weightKg,
+        heightCm: data.heightCm ?? user.heightCm,
+        bmi: plan.bmi ?? user.bmi,
+        bmiIsManual: data.bmiIsManual ?? user.bmiIsManual,
+        waterTargetMl: plan.waterTargetMl,
+        questionnaireCompleted: true,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id))
+      .returning();
+
+    // Update Mon–Sun workout plan with generated personalized split + matched animations
+    for (const dayPlan of plan.workoutDays) {
+      const existingDay = await db
+        .select()
+        .from(workoutDays)
+        .where(
+          and(
+            eq(workoutDays.userId, user.id),
+            eq(workoutDays.dayOfWeek, dayPlan.dayOfWeek),
+          ),
+        )
+        .limit(1);
+
+      let dayId: number;
+      if (existingDay[0]) {
+        dayId = existingDay[0].id;
+        await db
+          .update(workoutDays)
+          .set({
+            title: dayPlan.title,
+            subtitle: dayPlan.subtitle,
+            isRestDay: dayPlan.isRestDay,
+          })
+          .where(eq(workoutDays.id, dayId));
+        await db
+          .delete(workoutItems)
+          .where(and(eq(workoutItems.userId, user.id), eq(workoutItems.workoutDayId, dayId)));
+      } else {
+        const insertedDay = await db
+          .insert(workoutDays)
+          .values({
+            userId: user.id,
+            dayOfWeek: dayPlan.dayOfWeek,
+            title: dayPlan.title,
+            subtitle: dayPlan.subtitle,
+            isRestDay: dayPlan.isRestDay,
+          })
+          .returning();
+        dayId = insertedDay[0].id;
+      }
+
+      if (dayPlan.items.length > 0) {
+        await db.insert(workoutItems).values(
+          dayPlan.items.map((item, idx) => ({
+            userId: user.id,
+            workoutDayId: dayId,
+            category: item.category,
+            name: item.name,
+            target: item.target,
+            animationKey: item.animationKey,
+            sortOrder: idx,
+            isActive: true,
+          })),
+        );
+      }
+    }
+
+    // Replace nutrition templates with personalized diet & water cards
+    await db.delete(nutritionTemplates).where(eq(nutritionTemplates.userId, user.id));
+    await db.insert(nutritionTemplates).values(
+      plan.nutritionTemplates.map((tpl, idx) => ({
+        userId: user.id,
+        kind: tpl.kind,
+        title: tpl.title,
+        subtitle: tpl.subtitle,
+        animationKey: tpl.animationKey,
+        sortOrder: idx,
+        isActive: true,
+      })),
+    );
+
+    res.json({
+      ok: true,
+      user: serializeUser(updatedUsers[0]),
+      summary: plan.summary,
+      aiVerdict: plan.aiVerdict,
+    });
+  } catch (error) {
+    console.error('POST /api/onboarding/questionnaire failed:', error);
+    res.status(500).json({ error: 'Failed to generate your personalized plan.' });
   }
 });
 
@@ -595,6 +728,7 @@ app.post('/api/plans/workout-item', requireAuth, async (req: AuthRequest, res) =
       .limit(1);
 
     const nextOrder = (existingItems[0]?.sortOrder ?? -1) + 1;
+    const animationMatch = matchWorkoutAnimation(parsed.data.name, parsed.data.category);
 
     const inserted = await db
       .insert(workoutItems)
@@ -604,12 +738,13 @@ app.post('/api/plans/workout-item', requireAuth, async (req: AuthRequest, res) =
         category: parsed.data.category,
         name: parsed.data.name,
         target: parsed.data.target,
+        animationKey: animationMatch.key,
         sortOrder: nextOrder,
         isActive: true,
       })
       .returning();
 
-    res.status(201).json({ item: inserted[0] });
+    res.status(201).json({ item: inserted[0], animationMatch });
   } catch (error) {
     console.error('POST /api/plans/workout-item failed:', error);
     res.status(500).json({ error: 'Failed to add exercise card.' });
@@ -636,12 +771,14 @@ app.patch('/api/plans/workout-item/:itemId', requireAuth, async (req: AuthReques
     }
 
     const user = await resolveUser(req);
+    const animationMatch = matchWorkoutAnimation(parsed.data.name, parsed.data.category);
     const updated = await db
       .update(workoutItems)
       .set({
         category: parsed.data.category,
         name: parsed.data.name,
         target: parsed.data.target,
+        animationKey: animationMatch.key,
       })
       .where(and(eq(workoutItems.id, itemId), eq(workoutItems.userId, user.id)))
       .returning();
@@ -651,7 +788,7 @@ app.patch('/api/plans/workout-item/:itemId', requireAuth, async (req: AuthReques
       return;
     }
 
-    res.json({ item: updated[0] });
+    res.json({ item: updated[0], animationMatch });
   } catch (error) {
     console.error('PATCH /api/plans/workout-item failed:', error);
     res.status(500).json({ error: 'Failed to update exercise card.' });
@@ -707,6 +844,7 @@ app.post('/api/plans/nutrition-template', requireAuth, async (req: AuthRequest, 
       .limit(1);
 
     const nextOrder = (existing[0]?.sortOrder ?? -1) + 1;
+    const animationMatch = matchNutritionAnimation(parsed.data.title, parsed.data.kind);
 
     const inserted = await db
       .insert(nutritionTemplates)
@@ -715,12 +853,13 @@ app.post('/api/plans/nutrition-template', requireAuth, async (req: AuthRequest, 
         kind: parsed.data.kind,
         title: parsed.data.title,
         subtitle: parsed.data.subtitle ?? null,
+        animationKey: animationMatch.key,
         sortOrder: nextOrder,
         isActive: true,
       })
       .returning();
 
-    res.status(201).json({ template: inserted[0] });
+    res.status(201).json({ template: inserted[0], animationMatch });
   } catch (error) {
     console.error('POST /api/plans/nutrition-template failed:', error);
     res.status(500).json({ error: 'Failed to add nutrition card.' });
@@ -748,22 +887,32 @@ app.patch('/api/plans/nutrition-template/:id', requireAuth, async (req: AuthRequ
     }
 
     const user = await resolveUser(req);
-    const updated = await db
-      .update(nutritionTemplates)
-      .set({
-        ...(parsed.data.kind ? { kind: parsed.data.kind } : {}),
-        title: parsed.data.title,
-        subtitle: parsed.data.subtitle ?? null,
-      })
+    const existingRow = await db
+      .select({ kind: nutritionTemplates.kind })
+      .from(nutritionTemplates)
       .where(and(eq(nutritionTemplates.id, id), eq(nutritionTemplates.userId, user.id)))
-      .returning();
+      .limit(1);
 
-    if (updated.length === 0) {
+    if (existingRow.length === 0) {
       res.status(404).json({ error: 'Nutrition card not found.' });
       return;
     }
 
-    res.json({ template: updated[0] });
+    const effectiveKind = (parsed.data.kind ?? existingRow[0].kind) as 'routine' | 'meal' | 'water';
+    const animationMatch = matchNutritionAnimation(parsed.data.title, effectiveKind);
+
+    const updated = await db
+      .update(nutritionTemplates)
+      .set({
+        kind: effectiveKind,
+        title: parsed.data.title,
+        subtitle: parsed.data.subtitle ?? null,
+        animationKey: animationMatch.key,
+      })
+      .where(and(eq(nutritionTemplates.id, id), eq(nutritionTemplates.userId, user.id)))
+      .returning();
+
+    res.json({ template: updated[0], animationMatch });
   } catch (error) {
     console.error('PATCH /api/plans/nutrition-template failed:', error);
     res.status(500).json({ error: 'Failed to update nutrition card.' });
@@ -796,302 +945,62 @@ app.delete('/api/plans/nutrition-template/:id', requireAuth, async (req: AuthReq
   }
 });
 
-const transcribeSchema = z.object({
-  audioBase64: z.string().min(10),
-  mimeType: z.string().min(3).max(80),
-});
-
-app.post('/api/ai/transcribe-audio', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const parsed = transcribeSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid audio payload.' });
-      return;
-    }
-
-    const normalizedMime = parsed.data.mimeType.split(';')[0].trim() || 'audio/webm';
-
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.5-transcribe',
-      input: [
-        {
-          type: 'audio',
-          data: parsed.data.audioBase64,
-          mime_type: normalizedMime,
-        },
-        {
-          type: 'text',
-          text: 'Transcribe this short meal voice note cleanly into concise plain text describing the food and portions eaten. Remove filler words.',
-        },
-      ],
-      store: false,
-    });
-
-    const transcript = (interaction.output_text ?? '').trim();
-    if (!transcript) {
-      res.status(422).json({ error: 'No speech detected. Please try recording again.' });
-      return;
-    }
-
-    res.json({ transcript });
-  } catch (error) {
-    console.error('POST /api/ai/transcribe-audio failed:', error);
-    res.status(500).json({ error: 'Voice transcription failed. Please try again or type your meal.' });
-  }
-});
-
-const mealPhotoSchema = z.object({
-  imageBase64: z.string().min(10),
-  mimeType: z.string().min(3).max(60),
-  mealTitle: z.string().max(60).optional(),
-});
-
-app.post('/api/ai/analyze-meal-photo', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const parsed = mealPhotoSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid image payload.' });
-      return;
-    }
-
-    const normalizedMime = parsed.data.mimeType.split(';')[0].trim() || 'image/jpeg';
-    const mealLabel = parsed.data.mealTitle ? ` (${parsed.data.mealTitle})` : '';
-
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction:
-        'You are a concise nutrition logger. Identify the foods and approximate portions visible in the meal photo. Return compact JSON with a plain-text description under 30 words and a short estimated macro note like "~520 kcal · 32g protein".',
-      input: [
-        {
-          type: 'image',
-          data: parsed.data.imageBase64,
-          mime_type: normalizedMime,
-        },
-        {
-          type: 'text',
-          text: `Log this meal photo${mealLabel} into a concise food description and estimated kcal/protein note.`,
-        },
-      ],
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            description: { type: 'string' },
-            nutritionNote: { type: 'string' },
-          },
-          required: ['description', 'nutritionNote'],
-        },
-      },
-    });
-
-    const raw = (interaction.output_text ?? '').trim();
-    const data = JSON.parse(raw) as { description: string; nutritionNote: string };
-    res.json({
-      description: data.description.trim(),
-      nutritionNote: data.nutritionNote.trim(),
-    });
-  } catch (error) {
-    console.error('POST /api/ai/analyze-meal-photo failed:', error);
-    res.status(500).json({ error: 'Meal photo analysis failed. Please try again or enter text.' });
-  }
-});
-
-const scoreRequestSchema = z.object({
+// Persist locally evaluated fitness score (zero cloud AI API calls!)
+const saveScoreSchema = z.object({
   date: z.string().regex(DATE_RE),
+  score: z.number().min(0).max(10),
+  workoutScore: z.number().min(0).max(10),
+  nutritionScore: z.number().min(0).max(10),
+  hydrationScore: z.number().min(0).max(10),
+  verdict: z.string().trim().min(1).max(300),
+  tips: z.array(z.string().trim().min(1).max(300)).max(5),
+  compactContext: z.string().min(1).max(2000),
 });
 
-app.post('/api/ai/fitness-score', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/scores', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const parsed = scoreRequestSchema.safeParse(req.body);
+    const parsed = saveScoreSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid date for fitness score.' });
+      res.status(400).json({ error: 'Invalid fitness score payload.' });
       return;
     }
 
     const user = await resolveUser(req);
-    const { date } = parsed.data;
-    const dow = getDayOfWeekFromIso(date);
-
-    const dayRows = await db
-      .select()
-      .from(workoutDays)
-      .where(and(eq(workoutDays.userId, user.id), eq(workoutDays.dayOfWeek, dow)))
-      .limit(1);
-
-    const day = dayRows[0];
-    const wItems = day
-      ? await db
-          .select()
-          .from(workoutItems)
-          .where(
-            and(
-              eq(workoutItems.userId, user.id),
-              eq(workoutItems.workoutDayId, day.id),
-              eq(workoutItems.isActive, true),
-            ),
-          )
-          .orderBy(asc(workoutItems.sortOrder))
-      : [];
-
-    const wLogs = await db
-      .select()
-      .from(dailyWorkoutLogs)
-      .where(and(eq(dailyWorkoutLogs.userId, user.id), eq(dailyWorkoutLogs.date, date)));
-    const wDoneSet = new Set(wLogs.filter((l) => l.completed).map((l) => l.workoutItemId));
-
-    const strengthDone: string[] = [];
-    const strengthMissed: string[] = [];
-    const cardioDone: string[] = [];
-    const cardioMissed: string[] = [];
-
-    for (const item of wItems) {
-      const done = wDoneSet.has(item.id);
-      if (item.category === 'cardio') {
-        (done ? cardioDone : cardioMissed).push(item.name);
-      } else {
-        (done ? strengthDone : strengthMissed).push(item.name);
-      }
-    }
-
-    const templates = await db
-      .select()
-      .from(nutritionTemplates)
-      .where(
-        and(eq(nutritionTemplates.userId, user.id), eq(nutritionTemplates.isActive, true)),
-      )
-      .orderBy(asc(nutritionTemplates.sortOrder));
-
-    const nLogs = await db
-      .select()
-      .from(dailyNutritionLogs)
-      .where(
-        and(eq(dailyNutritionLogs.userId, user.id), eq(dailyNutritionLogs.date, date)),
-      );
-    const nLogMap = new Map(nLogs.map((l) => [l.templateId, l]));
-
-    const routinesDone: string[] = [];
-    const routinesMissed: string[] = [];
-    const mealsLogged: Array<{ title: string; text: string; note?: string | null }> = [];
-    const mealsMissed: string[] = [];
-    let totalWaterMl = 0;
-
-    for (const tpl of templates) {
-      const log = nLogMap.get(tpl.id);
-      if (tpl.kind === 'water') {
-        totalWaterMl += log?.waterMl ?? 0;
-      } else if (tpl.kind === 'routine') {
-        if (log?.completed) routinesDone.push(tpl.title);
-        else routinesMissed.push(tpl.title);
-      } else if (tpl.kind === 'meal') {
-        if (log?.completed && log.logText?.trim()) {
-          mealsLogged.push({ title: tpl.title, text: log.logText, note: log.aiNote });
-        } else if (log?.completed) {
-          mealsLogged.push({ title: tpl.title, text: 'Completed (no details logged)' });
-        } else {
-          mealsMissed.push(tpl.title);
-        }
-      }
-    }
-
-    const compactContext = buildCompactContext({
-      date,
-      dayOfWeek: dow,
-      workoutTitle: day?.title ?? 'Unscheduled',
-      isRestDay: day?.isRestDay ?? false,
-      strengthDone,
-      strengthMissed,
-      cardioDone,
-      cardioMissed,
-      routinesDone,
-      routinesMissed,
-      mealsLogged,
-      mealsMissed,
-      waterMl: totalWaterMl,
-      waterTargetMl: user.waterTargetMl,
-    });
-
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction:
-        'You are a strict, fair personal fitness coach evaluating one day of health logs in compact notation. Score strictly out of 10 (one decimal place, 0.0 to 10.0). Weight: Training 45%, Nutrition 35%, Hydration 20%. On rest days, grade active recovery generously if completed. Provide a crisp 1-sentence verdict and 2 to 3 specific, actionable tips for tomorrow.',
-      input: `Evaluate this compact daily health log:\n${compactContext}`,
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            score: { type: 'number' },
-            workoutScore: { type: 'number' },
-            nutritionScore: { type: 'number' },
-            hydrationScore: { type: 'number' },
-            verdict: { type: 'string' },
-            tips: {
-              type: 'array',
-              items: { type: 'string' },
-            },
-          },
-          required: [
-            'score',
-            'workoutScore',
-            'nutritionScore',
-            'hydrationScore',
-            'verdict',
-            'tips',
-          ],
-        },
-      },
-    });
-
-    const raw = (interaction.output_text ?? '').trim();
-    const result = JSON.parse(raw) as {
-      score: number;
-      workoutScore: number;
-      nutritionScore: number;
-      hydrationScore: number;
-      verdict: string;
-      tips: string[];
-    };
-
-    const clamp10 = (n: number) =>
-      Math.max(0, Math.min(10, Math.round(n * 10) / 10));
-
-    const scoreVal = clamp10(result.score);
-    const workoutScoreVal = clamp10(result.workoutScore);
-    const nutritionScoreVal = clamp10(result.nutritionScore);
-    const hydrationScoreVal = clamp10(result.hydrationScore);
-    const tipsClean = (result.tips ?? []).slice(0, 3).map((t) => String(t).trim()).filter(Boolean);
     const evaluatedAt = new Date();
+    const {
+      date,
+      score,
+      workoutScore,
+      nutritionScore,
+      hydrationScore,
+      verdict,
+      tips,
+      compactContext,
+    } = parsed.data;
 
     await db
       .insert(dailyFitnessScores)
       .values({
         userId: user.id,
         date,
-        score: scoreVal,
-        workoutScore: workoutScoreVal,
-        nutritionScore: nutritionScoreVal,
-        hydrationScore: hydrationScoreVal,
-        verdict: result.verdict.trim(),
-        tips: tipsClean,
+        score,
+        workoutScore,
+        nutritionScore,
+        hydrationScore,
+        verdict,
+        tips,
         compactContext,
         evaluatedAt,
       })
       .onConflictDoUpdate({
         target: [dailyFitnessScores.userId, dailyFitnessScores.date],
         set: {
-          score: scoreVal,
-          workoutScore: workoutScoreVal,
-          nutritionScore: nutritionScoreVal,
-          hydrationScore: hydrationScoreVal,
-          verdict: result.verdict.trim(),
-          tips: tipsClean,
+          score,
+          workoutScore,
+          nutritionScore,
+          hydrationScore,
+          verdict,
+          tips,
           compactContext,
           evaluatedAt,
         },
@@ -1100,19 +1009,19 @@ app.post('/api/ai/fitness-score', requireAuth, async (req: AuthRequest, res) => 
     res.json({
       score: {
         date,
-        score: scoreVal,
-        workoutScore: workoutScoreVal,
-        nutritionScore: nutritionScoreVal,
-        hydrationScore: hydrationScoreVal,
-        verdict: result.verdict.trim(),
-        tips: tipsClean,
+        score,
+        workoutScore,
+        nutritionScore,
+        hydrationScore,
+        verdict,
+        tips,
         compactContext,
         evaluatedAt: evaluatedAt.toISOString(),
       },
     });
   } catch (error) {
-    console.error('POST /api/ai/fitness-score failed:', error);
-    res.status(500).json({ error: 'Unable to calculate fitness score right now. Please try again.' });
+    console.error('POST /api/scores failed:', error);
+    res.status(500).json({ error: 'Failed to save fitness score.' });
   }
 });
 
@@ -1145,14 +1054,280 @@ app.get('/api/scores', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// User Suggestions, Feature Requests & Bug Reports
+const createFeedbackSchema = z.object({
+  type: z.enum(['suggestion', 'bug', 'feature']),
+  category: z.string().trim().min(1).max(40),
+  severity: z.enum(['low', 'medium', 'high']).nullable().optional(),
+  title: z.string().trim().min(3).max(120),
+  description: z.string().trim().min(5).max(1500),
+  pageContext: z.string().trim().max(40).nullable().optional(),
+});
+
+app.post('/api/feedback', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const parsed = createFeedbackSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a short title and description (at least 5 characters).' });
+      return;
+    }
+
+    const user = await resolveUser(req);
+    const inserted = await db
+      .insert(feedbackReports)
+      .values({
+        userId: user.id,
+        userEmail: user.email,
+        userName: user.displayName ?? null,
+        type: parsed.data.type,
+        category: parsed.data.category,
+        severity: parsed.data.type === 'bug' ? (parsed.data.severity ?? 'medium') : null,
+        title: parsed.data.title,
+        description: parsed.data.description,
+        pageContext: parsed.data.pageContext ?? null,
+        status: 'open',
+      })
+      .returning();
+
+    const r = inserted[0];
+    res.status(201).json({
+      report: {
+        ...r,
+        createdAt: r.createdAt.toISOString(),
+        updatedAt: r.updatedAt.toISOString(),
+      },
+    });
+  } catch (error) {
+    console.error('POST /api/feedback failed:', error);
+    res.status(500).json({ error: 'Failed to submit feedback.' });
+  }
+});
+
+app.get('/api/feedback/mine', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveUser(req);
+    const rows = await db
+      .select()
+      .from(feedbackReports)
+      .where(eq(feedbackReports.userId, user.id))
+      .orderBy(desc(feedbackReports.createdAt))
+      .limit(30);
+
+    res.json({
+      reports: rows.map((r) => ({
+        ...r,
+        createdAt: r.createdAt.toISOString(),
+        updatedAt: r.updatedAt.toISOString(),
+      })),
+    });
+  } catch (error) {
+    console.error('GET /api/feedback/mine failed:', error);
+    res.status(500).json({ error: 'Failed to load your feedback history.' });
+  }
+});
+
+// Super-Admin Dashboard routes (strictly restricted server-side to OWNER_EMAIL)
+app.get('/api/admin/overview', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const email = (req.user?.email ?? '').toLowerCase();
+    if (email !== OWNER_EMAIL) {
+      res.status(403).json({ error: 'Forbidden: Super admin access only.' });
+      return;
+    }
+
+    const [
+      uCnt,
+      wdCnt,
+      wiCnt,
+      ntCnt,
+      wlCnt,
+      nlCnt,
+      fsCnt,
+      fbCnt,
+      openFbCnt,
+      userList,
+      recentScoresRaw,
+      feedbackList,
+    ] = await Promise.all([
+      db.select({ value: count() }).from(users),
+      db.select({ value: count() }).from(workoutDays),
+      db.select({ value: count() }).from(workoutItems),
+      db.select({ value: count() }).from(nutritionTemplates),
+      db.select({ value: count() }).from(dailyWorkoutLogs),
+      db.select({ value: count() }).from(dailyNutritionLogs),
+      db.select({ value: count() }).from(dailyFitnessScores),
+      db.select({ value: count() }).from(feedbackReports),
+      db
+        .select({ value: count() })
+        .from(feedbackReports)
+        .where(eq(feedbackReports.status, 'open')),
+      db
+        .select({
+          id: users.id,
+          email: users.email,
+          displayName: users.displayName,
+          waterTargetMl: users.waterTargetMl,
+          weightKg: users.weightKg,
+          heightCm: users.heightCm,
+          bmi: users.bmi,
+          gender: users.gender,
+          fitnessGoal: users.fitnessGoal,
+          experienceLevel: users.experienceLevel,
+          daysPerWeek: users.daysPerWeek,
+          equipment: users.equipment,
+          dietPreference: users.dietPreference,
+          questionnaireCompleted: users.questionnaireCompleted,
+          onboardingCompleted: users.onboardingCompleted,
+          createdAt: users.createdAt,
+        })
+        .from(users)
+        .orderBy(desc(users.createdAt))
+        .limit(100),
+      db
+        .select({
+          date: dailyFitnessScores.date,
+          userEmail: users.email,
+          score: dailyFitnessScores.score,
+          verdict: dailyFitnessScores.verdict,
+        })
+        .from(dailyFitnessScores)
+        .innerJoin(users, eq(dailyFitnessScores.userId, users.id))
+        .orderBy(desc(dailyFitnessScores.evaluatedAt))
+        .limit(25),
+      db
+        .select()
+        .from(feedbackReports)
+        .orderBy(desc(feedbackReports.createdAt))
+        .limit(100),
+    ]);
+
+    res.json({
+      counts: {
+        users: Number(uCnt[0]?.value ?? 0),
+        workoutDays: Number(wdCnt[0]?.value ?? 0),
+        workoutItems: Number(wiCnt[0]?.value ?? 0),
+        nutritionTemplates: Number(ntCnt[0]?.value ?? 0),
+        dailyWorkoutLogs: Number(wlCnt[0]?.value ?? 0),
+        dailyNutritionLogs: Number(nlCnt[0]?.value ?? 0),
+        dailyFitnessScores: Number(fsCnt[0]?.value ?? 0),
+        feedbackReports: Number(fbCnt[0]?.value ?? 0),
+        openFeedback: Number(openFbCnt[0]?.value ?? 0),
+      },
+      users: userList.map((u) => ({
+        ...u,
+        createdAt: u.createdAt.toISOString(),
+      })),
+      recentScores: recentScoresRaw,
+      feedbackReports: feedbackList.map((r) => ({
+        ...r,
+        createdAt: r.createdAt.toISOString(),
+        updatedAt: r.updatedAt.toISOString(),
+      })),
+    });
+  } catch (error) {
+    console.error('GET /api/admin/overview failed:', error);
+    res.status(500).json({ error: 'Failed to load admin dashboard.' });
+  }
+});
+
+const updateAdminFeedbackSchema = z.object({
+  status: z.enum(['open', 'in_review', 'planned', 'resolved']),
+  adminNote: z.string().trim().max(500).nullable().optional(),
+});
+
+app.patch('/api/admin/feedback/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const email = (req.user?.email ?? '').toLowerCase();
+    if (email !== OWNER_EMAIL) {
+      res.status(403).json({ error: 'Forbidden: Super admin access only.' });
+      return;
+    }
+
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid feedback ID.' });
+      return;
+    }
+
+    const parsed = updateAdminFeedbackSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid status update.' });
+      return;
+    }
+
+    const updated = await db
+      .update(feedbackReports)
+      .set({
+        status: parsed.data.status,
+        adminNote: parsed.data.adminNote ?? null,
+        updatedAt: new Date(),
+      })
+      .where(eq(feedbackReports.id, id))
+      .returning();
+
+    if (updated.length === 0) {
+      res.status(404).json({ error: 'Feedback report not found.' });
+      return;
+    }
+
+    const r = updated[0];
+    res.json({
+      report: {
+        ...r,
+        createdAt: r.createdAt.toISOString(),
+        updatedAt: r.updatedAt.toISOString(),
+      },
+    });
+  } catch (error) {
+    console.error('PATCH /api/admin/feedback/:id failed:', error);
+    res.status(500).json({ error: 'Failed to update feedback report.' });
+  }
+});
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
+  const port = Number(process.env.PORT ?? 3000);
+  const httpServer = http.createServer(app);
 
   if (!isProd) {
+    const isHmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: !isHmrDisabled,
+        ws: isHmrDisabled ? false : { server: httpServer },
+        allowedHosts: true,
+      },
       appType: 'spa',
     });
+
+    if (isHmrDisabled) {
+      // Vite 8 injects /@vite/client and unconditionally opens an HMR WebSocket
+      // (falling back to :24678 in middlewareMode) even with hmr: false and ws: false.
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const result = await vite.transformRequest('/@vite/client');
+          if (!result) {
+            next();
+            return;
+          }
+          const patched = result.code
+            .replace(/await wsTransport\.connect\(handlers\);/g, 'return;')
+            .replace(/wsTransport\.send\(data\);/g, 'void data;')
+            .replace(/await wsTransport\.disconnect\(\);/g, 'return;')
+            .replace(
+              /new WebSocket\(socketUrl, "vite-ping"\)/g,
+              '({ readyState: 3, addEventListener() {}, close() {} })'
+            );
+          res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(patched);
+        } catch (err) {
+          next(err);
+        }
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -1162,8 +1337,7 @@ async function startServer() {
     });
   }
 
-  const port = Number(process.env.PORT ?? 3000);
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`PulseTrack server listening on http://0.0.0.0:${port}`);
   });
 }
