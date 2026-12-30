@@ -5,7 +5,6 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { and, asc, count, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
   dailyFitnessScores,
@@ -1290,6 +1289,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const isHmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {

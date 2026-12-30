@@ -1,15 +1,39 @@
 /// <reference lib="webworker" />
 
-import {
-  AutoModelForImageTextToText,
-  AutoProcessor,
-  env,
-  pipeline,
-  RawImage,
-} from '@huggingface/transformers';
+const TRANSFORMERS_CDN_URL =
+  'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.4.0/dist/transformers.web.min.js';
 
-env.allowLocalModels = false;
-env.useBrowserCache = true;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type TransformersModule = {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  AutoModelForImageTextToText: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  AutoProcessor: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  env: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  pipeline: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  RawImage: any;
+};
+
+let transformersPromise: Promise<TransformersModule> | null = null;
+
+function loadTransformers(): Promise<TransformersModule> {
+  if (!transformersPromise) {
+    transformersPromise = (
+      import(/* @vite-ignore */ TRANSFORMERS_CDN_URL) as Promise<TransformersModule>
+    ).then((mod) => {
+      mod.env.allowLocalModels = false;
+      mod.env.useBrowserCache = true;
+      return mod;
+    }).catch((err) => {
+      transformersPromise = null;
+      throw err;
+    });
+  }
+  return transformersPromise;
+}
 
 type DeviceKind = 'webgpu' | 'wasm';
 type ModelStage = 'voice' | 'vision';
@@ -202,6 +226,7 @@ async function getTranscriber() {
     const caps = await detectCapabilities();
     const tracker = makeProgressTracker('voice');
     transcriberPromise = (async () => {
+      const { pipeline } = await loadTransformers();
       if (caps.device === 'webgpu' && caps.hasShaderF16) {
         try {
           const model = await withTimeout(
@@ -242,6 +267,7 @@ async function getVisionBundle() {
     const caps = await detectCapabilities();
     const tracker = makeProgressTracker('vision');
     visionBundlePromise = (async () => {
+      const { AutoProcessor, AutoModelForImageTextToText } = await loadTransformers();
       const processor = await AutoProcessor.from_pretrained(VISION_MODEL, {
         progress_callback: tracker.callback,
       });
@@ -344,7 +370,10 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
     }
 
     if (msg.action === 'describe-image') {
-      const { processor, model } = await getVisionBundle();
+      const [{ RawImage }, { processor, model }] = await Promise.all([
+        loadTransformers(),
+        getVisionBundle(),
+      ]);
       const image = await RawImage.fromURL(msg.imageDataUrl);
       const messages = [
         {
