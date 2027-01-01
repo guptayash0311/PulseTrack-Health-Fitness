@@ -9,9 +9,11 @@ interface AuthScreenProps {
 export const AuthScreen: React.FC<AuthScreenProps> = ({ onBack }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [canceled, setCanceled] = useState(false);
 
   const handleGoogleSignIn = async () => {
     setError(null);
+    setCanceled(false);
     setLoading(true);
     try {
       await signInWithGoogle();
@@ -20,14 +22,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onBack }) => {
         typeof err === 'object' && err !== null && 'code' in err
           ? String((err as { code: string }).code)
           : '';
-      if (code === 'auth/popup-closed-by-user') {
+      if (
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request'
+      ) {
+        setCanceled(true);
         setError('Sign-in was canceled. Tap below whenever you are ready.');
       } else if (code === 'auth/popup-blocked') {
         setError('Popup blocked by your browser. Please allow popups and try again.');
+      } else if (code === 'auth/network-request-failed') {
+        setError('Network connection lost. Please check your internet and try again.');
       } else {
         setError('Google Sign-In could not be completed. Please try again.');
+        console.error('Google Sign-In error:', err);
       }
-      console.error('Google Sign-In error:', err);
     } finally {
       setLoading(false);
     }
@@ -70,8 +78,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onBack }) => {
 
           {error && (
             <div
-              role="alert"
-              className="mt-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+              role={canceled ? 'status' : 'alert'}
+              className={`mt-5 rounded-xl border px-4 py-3 text-sm ${
+                canceled
+                  ? 'border-[#E2E6E3] bg-[#F6F7F6] text-[#525B56]'
+                  : 'border-red-200 bg-red-50 text-red-700'
+              }`}
             >
               {error}
             </div>

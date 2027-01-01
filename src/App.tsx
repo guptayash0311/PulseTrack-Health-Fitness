@@ -627,6 +627,8 @@ export default function App() {
             workoutDay={daily?.workoutDay ?? null}
             nutritionItems={daily?.nutritionItems ?? []}
             currentScore={daily?.score ?? null}
+            aiState={aiState}
+            onOpenAILoader={() => setAiLoaderOpen(true)}
             onBack={() => setActiveView('hub')}
             onScoreUpdated={handleScoreUpdated}
           />

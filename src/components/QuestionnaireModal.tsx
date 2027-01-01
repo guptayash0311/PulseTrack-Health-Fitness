@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -9,8 +9,16 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import {
+  buildNormalizedPlanContext,
+  type RefinedPlanOutput,
+} from '../lib/aiContext.ts';
 import { authFetch } from '../lib/firebase.ts';
-import type { LocalAIState } from '../lib/localAiClient.ts';
+import {
+  isLocalAICachedOnDevice,
+  refinePlanLocally,
+  type LocalAIState,
+} from '../lib/localAiClient.ts';
 import { generatePersonalizedPlan } from '../lib/planGenerator.ts';
 import { getBmiCategory } from '../lib/nutritionEstimator.ts';
 import type {
@@ -87,6 +95,15 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [polishingPlanAi, setPolishingPlanAi] = useState(false);
+  const [refinedPlan, setRefinedPlan] = useState<RefinedPlanOutput | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      aiAbortRef.current?.abort();
+    };
+  }, []);
 
   const parsedWeight = parseFloat(weightKg);
   const parsedHeight = parseFloat(heightCm);
@@ -137,13 +154,74 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
   const aiReady = aiState.voiceReady && aiState.visionReady;
   const aiCached = aiReady || aiState.cachedOnDevice;
 
-  const handleNext = () => {
+  const buildQuestionnaireInput = () => ({
+    gender,
+    fitnessGoal: goal,
+    experienceLevel: experience,
+    daysPerWeek,
+    equipment,
+    dietPreference: diet,
+    weightKg:
+      Number.isFinite(parsedWeight) && parsedWeight >= 20 && parsedWeight <= 400
+        ? parsedWeight
+        : null,
+    heightCm:
+      Number.isFinite(parsedHeight) && parsedHeight >= 80 && parsedHeight <= 260
+        ? parsedHeight
+        : null,
+    manualBmi:
+      Number.isFinite(parsedManualBmi) && parsedManualBmi >= 10 && parsedManualBmi <= 70
+        ? Math.round(parsedManualBmi * 10) / 10
+        : null,
+    bmiIsManual: bmiMode === 'manual',
+  });
+
+  const handleSkipPlanAi = () => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setPolishingPlanAi(false);
+    setPreparingPlan(false);
+    setStep(4);
+  };
+
+  const handleNext = async () => {
     if (step === 3) {
+      aiAbortRef.current?.abort();
+      setRefinedPlan(null);
       setPreparingPlan(true);
-      window.setTimeout(() => {
-        setPreparingPlan(false);
-        setStep(4);
-      }, 650);
+
+      const available =
+        aiCached || (await isLocalAICachedOnDevice());
+
+      if (!available) {
+        setPolishingPlanAi(false);
+        window.setTimeout(() => {
+          setPreparingPlan(false);
+          setStep(4);
+        }, 450);
+        return;
+      }
+
+      const controller = new AbortController();
+      aiAbortRef.current = controller;
+      setPolishingPlanAi(true);
+
+      try {
+        const ctx = buildNormalizedPlanContext({
+          input: buildQuestionnaireInput(),
+          basePlan: previewPlan,
+        });
+        const refined = await refinePlanLocally(ctx, 25_000, controller.signal);
+        if (controller.signal.aborted) return;
+        setRefinedPlan(refined);
+      } finally {
+        if (!controller.signal.aborted) {
+          aiAbortRef.current = null;
+          setPolishingPlanAi(false);
+          setPreparingPlan(false);
+          setStep(4);
+        }
+      }
       return;
     }
     setStep((s) => s + 1);
@@ -153,29 +231,19 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
     setSaving(true);
     setError(null);
     try {
+      const payload = {
+        ...buildQuestionnaireInput(),
+        ...(refinedPlan
+          ? {
+              aiSummary: refinedPlan.summary || undefined,
+              focusNote: refinedPlan.focusNote || undefined,
+              mealSubtitles: refinedPlan.mealSubtitles,
+            }
+          : {}),
+      };
       const res = await authFetch('/api/onboarding/questionnaire', {
         method: 'POST',
-        body: JSON.stringify({
-          gender,
-          fitnessGoal: goal,
-          experienceLevel: experience,
-          daysPerWeek,
-          equipment,
-          dietPreference: diet,
-          weightKg:
-            Number.isFinite(parsedWeight) && parsedWeight >= 20 && parsedWeight <= 400
-              ? parsedWeight
-              : null,
-          heightCm:
-            Number.isFinite(parsedHeight) && parsedHeight >= 80 && parsedHeight <= 260
-              ? parsedHeight
-              : null,
-          manualBmi:
-            Number.isFinite(parsedManualBmi) && parsedManualBmi >= 10 && parsedManualBmi <= 70
-              ? Math.round(parsedManualBmi * 10) / 10
-              : null,
-          bmiIsManual: bmiMode === 'manual',
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not apply personalized plan.');
@@ -493,15 +561,27 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
           )}
 
           {preparingPlan && (
-            <div className="py-16 flex flex-col items-center justify-center text-center space-y-3">
+            <div className="py-14 flex flex-col items-center justify-center text-center space-y-3">
               <Loader2 className="w-8 h-8 text-[#059669] animate-spin" />
               <h2 className="font-display text-lg font-bold text-[#141816]">
-                Building your matched preset plan…
+                {polishingPlanAi
+                  ? 'Personalizing your plan on device…'
+                  : 'Building your matched preset plan…'}
               </h2>
               <p className="text-xs text-[#525B56] max-w-xs leading-relaxed">
-                Matching your weekly split, set/rep scheme, hydration target, and
-                diet cards to your profile.
+                {polishingPlanAi
+                  ? 'Our safe formula locked your 7-day split. Local AI is adding concise, diet-checked coaching notes offline.'
+                  : 'Matching your weekly split, set/rep scheme, hydration target, and diet cards to your profile.'}
               </p>
+              {polishingPlanAi && (
+                <button
+                  type="button"
+                  onClick={handleSkipPlanAi}
+                  className="mt-2 min-h-[38px] px-4 rounded-xl border border-[#E2E6E3] text-xs font-semibold text-[#141816] hover:bg-[#EEF1EE]"
+                >
+                  Skip AI polish
+                </button>
+              )}
             </div>
           )}
 
@@ -509,21 +589,42 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
             <>
               <div>
                 <h2 className="font-display text-xl font-bold text-[#141816]">
-                  {aiCached ? 'Your Tailored Preset Plan' : 'Matched Preset Plan Applied'}
+                  {refinedPlan
+                    ? 'Your AI-Personalized Plan'
+                    : aiCached
+                      ? 'Your Tailored Preset Plan'
+                      : 'Matched Preset Plan Applied'}
                 </h2>
-                <p className="mt-1 text-sm text-[#525B56]">{previewPlan.summary}</p>
+                <p className="mt-1 text-sm text-[#525B56]">
+                  {refinedPlan?.summary || previewPlan.summary}
+                </p>
               </div>
 
-              {aiCached ? (
+              {refinedPlan ? (
+                <div className="rounded-2xl bg-[#ECFDF5] border border-[#059669]/25 p-3.5 text-xs text-[#141816] leading-relaxed flex items-start gap-2.5">
+                  <Cpu className="w-4 h-4 text-[#059669] shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div>
+                      <strong className="text-[#059669]">Preset + Local AI Personalized: </strong>
+                      Your 7-day split and water target come from PulseTrack’s verified
+                      formula. Local AI refined your plan rationale and meal tips privately
+                      on your device with diet compliance checks.
+                    </div>
+                    {refinedPlan.focusNote && (
+                      <p className="font-medium text-[#141816]">
+                        Weekly focus: {refinedPlan.focusNote}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : aiCached ? (
                 <div className="rounded-2xl bg-[#ECFDF5] border border-[#059669]/25 p-3.5 text-xs text-[#141816] leading-relaxed flex items-start gap-2.5">
                   <Cpu className="w-4 h-4 text-[#059669] shrink-0 mt-0.5" />
                   <div>
                     <strong className="text-[#059669]">Preset + Local AI Ready: </strong>
-                    Your weekly split uses PulseTrack’s structured coaching preset for
-                    your goal, BMI, and equipment so it’s safe and ready immediately.
-                    Your cached local AI models (Whisper Tiny &amp; SmolVLM) will
-                    handle offline voice notes and meal photo scans. You can edit any
-                    card anytime.
+                    Your weekly split uses PulseTrack’s safe coaching preset for your
+                    goal, BMI, and equipment. Local AI stays ready for offline meal scans,
+                    voice notes, and fitness score coaching.
                   </div>
                 </div>
               ) : (
@@ -534,8 +635,8 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
                     </strong>{' '}
                     We matched a structured <strong>preset plan</strong> for your body
                     profile, goal, equipment, and diet preference. You can edit every
-                    workout and meal card later to make it truly yours—or download the
-                    local AI models for offline meal photo &amp; voice note logging.
+                    workout and meal card later—or download the local AI models for
+                    on-device coaching tips, meal photos, and voice notes.
                   </div>
                   <button
                     type="button"
@@ -574,9 +675,20 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
 
               <div className="space-y-1.5">
                 <p className="text-xs font-semibold text-[#141816]">Nutrition &amp; Water Cards</p>
-                <p className="text-xs text-[#525B56]">
-                  {previewPlan.nutritionTemplates.map((n) => n.title).join(' · ')}
-                </p>
+                <div className="space-y-1.5">
+                  {previewPlan.nutritionTemplates.map((n) => {
+                    const aiMealTip = refinedPlan?.mealSubtitles?.[n.title];
+                    return (
+                      <div
+                        key={n.title}
+                        className="rounded-xl bg-[#F6F7F6] px-3 py-2 text-xs"
+                      >
+                        <p className="font-semibold text-[#141816]">{n.title}</p>
+                        <p className="text-[#525B56]">{aiMealTip || n.subtitle}</p>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </>
           )}

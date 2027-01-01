@@ -17,6 +17,7 @@ import {
   resizeImageFileToDataUrl,
   transcribeAudioLocally,
 } from '../lib/localAiClient.ts';
+import { classifyMealIntent } from '../lib/aiGuardrails.ts';
 import { estimateMacrosFromText } from '../lib/nutritionEstimator.ts';
 import type { NutritionItemDTO } from '../shared/types.ts';
 
@@ -103,7 +104,7 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
       return;
     }
     const est = estimateMacrosFromText(clean);
-    setAiNote(est.note);
+    setAiNote(est.valid ? est.note : '');
   };
 
   const handlePhotoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -214,7 +215,14 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
       setRecording(true);
       setRecordSeconds(0);
       timerRef.current = window.setInterval(() => {
-        setRecordSeconds((s) => s + 1);
+        setRecordSeconds((s) => {
+          const next = s + 1;
+          if (next >= 30 && mediaRecorderRef.current?.state === 'recording') {
+            mediaRecorderRef.current.stop();
+            setRecording(false);
+          }
+          return next;
+        });
       }, 1000);
     } catch (err) {
       console.error('Microphone error:', err);
@@ -230,13 +238,14 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
   };
 
   const handleSave = async () => {
-    const trimmed = logText.trim();
-    if (!trimmed) {
-      setError('Add a photo, record a voice note, or enter what you ate.');
+    const check = classifyMealIntent(logText);
+    if (!check.allowed) {
+      setError(check.reason || 'Please describe a real meal or food item.');
       return;
     }
-
-    const finalNote = aiNote.trim() || estimateMacrosFromText(trimmed).note;
+    const trimmed = check.sanitizedText;
+    const est = estimateMacrosFromText(trimmed);
+    const finalNote = aiNote.trim() || (est.valid ? est.note : '');
 
     setError(null);
     setSaving(true);

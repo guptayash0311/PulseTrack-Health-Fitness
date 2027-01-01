@@ -1,8 +1,11 @@
+import { classifyMealIntent } from './aiGuardrails.ts';
+
 export interface EstimatedMacros {
   kcal: number;
   proteinG: number;
   matchedItems: string[];
   note: string;
+  valid?: boolean;
 }
 
 interface FoodEntry {
@@ -72,7 +75,18 @@ function detectQuantityMultiplier(text: string, keyword: string): number {
 }
 
 export function estimateMacrosFromText(text: string): EstimatedMacros {
-  const clean = text.toLowerCase();
+  const intentCheck = classifyMealIntent(text);
+  if (!intentCheck.allowed) {
+    return {
+      kcal: 0,
+      proteinG: 0,
+      matchedItems: [],
+      note: 'Enter a food or meal description to estimate',
+      valid: false,
+    };
+  }
+
+  const clean = intentCheck.sanitizedText.toLowerCase();
   let kcal = 0;
   let proteinG = 0;
   const matchedItems: string[] = [];
@@ -88,7 +102,7 @@ export function estimateMacrosFromText(text: string): EstimatedMacros {
   }
 
   if (matchedItems.length === 0) {
-    // Sensible baseline if user/VLM describes a meal with uncommon names
+    // Valid food phrase (passed food intent guardrail) using a dish not in the base table
     kcal = 320;
     proteinG = 14;
     return {
@@ -96,6 +110,7 @@ export function estimateMacrosFromText(text: string): EstimatedMacros {
       proteinG,
       matchedItems: [],
       note: `~${kcal} kcal · ~${proteinG}g P (est.)`,
+      valid: true,
     };
   }
 
@@ -106,6 +121,7 @@ export function estimateMacrosFromText(text: string): EstimatedMacros {
     proteinG: roundedProtein,
     matchedItems,
     note: `~${roundedKcal} kcal · ~${roundedProtein}g P`,
+    valid: true,
   };
 }
 

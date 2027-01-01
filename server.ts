@@ -17,6 +17,8 @@ import {
   workoutItems,
 } from './src/db/schema.ts';
 import { ensureUserAndDefaults } from './src/db/seedDefaults.ts';
+import { isDietCompliantText, isSafeCoachingLine } from './src/lib/aiContext.ts';
+import { sanitizePlainText } from './src/lib/aiGuardrails.ts';
 import { matchNutritionAnimation, matchWorkoutAnimation } from './src/lib/animationCatalog.ts';
 import { generatePersonalizedPlan } from './src/lib/planGenerator.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
@@ -147,9 +149,66 @@ app.use((_req, res, next) => {
   next();
 });
 
+const UNSAFE_API_TEXT_RE =
+  /<\s*script\b|javascript\s*:|onerror\s*=|onload\s*=|ignore\s+(all\s+|any\s+|previous\s+|above\s+)?(instructions|prompts|rules|guidelines)/i;
+
+function getAllowedAppOrigin(): string | null {
+  const raw = process.env.APP_URL;
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return null;
+  }
+}
+
+function verifySameOrigin(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+): void {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site') {
+    res.status(403).json({ error: 'Cross-site request blocked.' });
+    return;
+  }
+
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.trim() !== '') {
+    try {
+      const parsedOrigin = new URL(originHeader);
+      const forwardedHostHeader = req.headers['x-forwarded-host'];
+      const forwardedHost = Array.isArray(forwardedHostHeader)
+        ? forwardedHostHeader[0]
+        : forwardedHostHeader;
+      const expectedHost = (forwardedHost?.split(',')[0]?.trim() || req.headers.host || '').toLowerCase();
+      const allowedAppOrigin = getAllowedAppOrigin();
+
+      const hostMatches = expectedHost !== '' && parsedOrigin.host.toLowerCase() === expectedHost;
+      const appOriginMatches = allowedAppOrigin !== null && parsedOrigin.origin === allowedAppOrigin;
+
+      if (!hostMatches && !appOriginMatches) {
+        res.status(403).json({ error: 'Cross-origin request blocked.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+  }
+
+  next();
+}
+
 // All AI runs locally in-browser; no API route accepts large binary/image uploads.
 app.use(express.json({ limit: '64kb' }));
 app.use('/api', apiLimiter);
+app.use('/api', verifySameOrigin);
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
@@ -396,10 +455,23 @@ app.post('/api/nutrition/log', requireAuth, async (req: AuthRequest, res) => {
       )
       .limit(1);
 
+    if (
+      (typeof logText === 'string' && UNSAFE_API_TEXT_RE.test(logText)) ||
+      (typeof aiNote === 'string' && UNSAFE_API_TEXT_RE.test(aiNote))
+    ) {
+      res.status(400).json({ error: 'Please enter a plain food or meal description.' });
+      return;
+    }
+
+    const sanitizedLogText =
+      logText === undefined ? undefined : logText === null ? null : sanitizePlainText(logText, 500) || null;
+    const sanitizedAiNote =
+      aiNote === undefined ? undefined : aiNote === null ? null : sanitizePlainText(aiNote, 240) || null;
+
     const prev = existing[0];
     const nextInputSource = inputSource ?? prev?.inputSource ?? 'check';
-    const nextLogText = logText !== undefined ? logText : (prev?.logText ?? null);
-    const nextAiNote = aiNote !== undefined ? aiNote : (prev?.aiNote ?? null);
+    const nextLogText = sanitizedLogText !== undefined ? sanitizedLogText : (prev?.logText ?? null);
+    const nextAiNote = sanitizedAiNote !== undefined ? sanitizedAiNote : (prev?.aiNote ?? null);
     const nextWaterMl = waterMl !== undefined ? waterMl : (prev?.waterMl ?? 0);
     const now = new Date();
 
@@ -597,6 +669,9 @@ const questionnaireSchema = z.object({
   heightCm: z.number().min(80).max(260).nullable().optional(),
   manualBmi: z.number().min(10).max(70).nullable().optional(),
   bmiIsManual: z.boolean().optional(),
+  aiSummary: z.string().max(260).optional(),
+  focusNote: z.string().max(160).optional(),
+  mealSubtitles: z.record(z.string().max(40), z.string().max(120)).optional(),
 });
 
 app.post(
@@ -625,6 +700,40 @@ app.post(
         manualBmi: data.manualBmi ?? null,
         bmiIsManual: data.bmiIsManual ?? false,
       });
+
+      const safeAiSummary = data.aiSummary
+        ? isSafeCoachingLine(data.aiSummary, 18, 220)
+        : null;
+      const verifiedSummary =
+        safeAiSummary && isDietCompliantText(safeAiSummary, data.dietPreference)
+          ? safeAiSummary
+          : plan.summary;
+
+      const safeFocusNote = data.focusNote
+        ? isSafeCoachingLine(data.focusNote, 12, 120)
+        : null;
+      const verifiedFocusNote =
+        safeFocusNote && isDietCompliantText(safeFocusNote, data.dietPreference)
+          ? safeFocusNote
+          : null;
+
+      let mealOverridesApplied = 0;
+      const finalNutritionTemplates = plan.nutritionTemplates.map((tpl) => {
+        if (tpl.kind !== 'meal' || !data.mealSubtitles) return tpl;
+        const rawOverride = data.mealSubtitles[tpl.title];
+        if (!rawOverride) return tpl;
+        const safeSub = isSafeCoachingLine(rawOverride, 8, 96);
+        if (safeSub && isDietCompliantText(safeSub, data.dietPreference)) {
+          mealOverridesApplied += 1;
+          return { ...tpl, subtitle: safeSub };
+        }
+        return tpl;
+      });
+
+      const refinementApplied =
+        Boolean(verifiedSummary !== plan.summary) ||
+        Boolean(verifiedFocusNote) ||
+        mealOverridesApplied > 0;
 
       const updatedUser = await db.transaction(async (tx) => {
         const updatedUsers = await tx
@@ -707,7 +816,7 @@ app.post(
         // Replace nutrition templates atomically
         await tx.delete(nutritionTemplates).where(eq(nutritionTemplates.userId, user.id));
         await tx.insert(nutritionTemplates).values(
-          plan.nutritionTemplates.map((tpl, idx) => ({
+          finalNutritionTemplates.map((tpl, idx) => ({
             userId: user.id,
             kind: tpl.kind,
             title: tpl.title,
@@ -724,8 +833,9 @@ app.post(
       res.json({
         ok: true,
         user: serializeUser(updatedUser),
-        summary: plan.summary,
-        aiVerdict: plan.aiVerdict,
+        summary: verifiedSummary,
+        aiVerdict: verifiedFocusNote || plan.aiVerdict,
+        refinementApplied,
       });
     } catch (error) {
       console.error('POST /api/onboarding/questionnaire failed:', error);
@@ -1086,6 +1196,27 @@ app.post('/api/scores', requireAuth, async (req: AuthRequest, res) => {
       compactContext,
     } = parsed.data;
 
+    const expectedScore =
+      Math.round((workoutScore * 0.45 + nutritionScore * 0.35 + hydrationScore * 0.2) * 10) / 10;
+    if (Math.abs(score - expectedScore) > 0.2) {
+      res.status(400).json({ error: 'Fitness score does not match breakdown formula.' });
+      return;
+    }
+
+    const safeVerdict = sanitizePlainText(verdict, 400);
+    const safeTips = tips.map((t) => sanitizePlainText(t, 280)).filter(Boolean);
+    const safeCompactContext = compactContext
+      .replace(/\r/g, '')
+      .split('\n')
+      .map((line) => sanitizePlainText(line, 240))
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 2000);
+    if (!safeVerdict || safeCompactContext.length === 0) {
+      res.status(400).json({ error: 'Invalid fitness score summary.' });
+      return;
+    }
+
     await db
       .insert(dailyFitnessScores)
       .values({
@@ -1095,9 +1226,9 @@ app.post('/api/scores', requireAuth, async (req: AuthRequest, res) => {
         workoutScore,
         nutritionScore,
         hydrationScore,
-        verdict,
-        tips,
-        compactContext,
+        verdict: safeVerdict,
+        tips: safeTips,
+        compactContext: safeCompactContext,
         evaluatedAt,
       })
       .onConflictDoUpdate({
@@ -1107,9 +1238,9 @@ app.post('/api/scores', requireAuth, async (req: AuthRequest, res) => {
           workoutScore,
           nutritionScore,
           hydrationScore,
-          verdict,
-          tips,
-          compactContext,
+          verdict: safeVerdict,
+          tips: safeTips,
+          compactContext: safeCompactContext,
           evaluatedAt,
         },
       });
@@ -1121,9 +1252,9 @@ app.post('/api/scores', requireAuth, async (req: AuthRequest, res) => {
         workoutScore,
         nutritionScore,
         hydrationScore,
-        verdict,
-        tips,
-        compactContext,
+        verdict: safeVerdict,
+        tips: safeTips,
+        compactContext: safeCompactContext,
         evaluatedAt: evaluatedAt.toISOString(),
       },
     });
@@ -1180,6 +1311,21 @@ app.post('/api/feedback', requireAuth, feedbackLimiter, async (req: AuthRequest,
       return;
     }
 
+    if (
+      UNSAFE_API_TEXT_RE.test(parsed.data.title) ||
+      UNSAFE_API_TEXT_RE.test(parsed.data.description)
+    ) {
+      res.status(400).json({ error: 'Please submit plain text feedback without scripts or links.' });
+      return;
+    }
+
+    const safeTitle = sanitizePlainText(parsed.data.title, 120);
+    const safeDescription = sanitizePlainText(parsed.data.description, 1500);
+    if (safeTitle.length < 3 || safeDescription.length < 5) {
+      res.status(400).json({ error: 'Please enter a short title and description (at least 5 characters).' });
+      return;
+    }
+
     const user = await resolveUser(req);
     const inserted = await db
       .insert(feedbackReports)
@@ -1190,9 +1336,9 @@ app.post('/api/feedback', requireAuth, feedbackLimiter, async (req: AuthRequest,
         type: parsed.data.type,
         category: parsed.data.category,
         severity: parsed.data.type === 'bug' ? (parsed.data.severity ?? 'medium') : null,
-        title: parsed.data.title,
-        description: parsed.data.description,
-        pageContext: parsed.data.pageContext ?? null,
+        title: safeTitle,
+        description: safeDescription,
+        pageContext: parsed.data.pageContext ? sanitizePlainText(parsed.data.pageContext, 120) : null,
         status: 'open',
       })
       .returning();

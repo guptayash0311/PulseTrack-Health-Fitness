@@ -1,3 +1,10 @@
+import type {
+  NormalizedPlanContext,
+  NormalizedScoreContext,
+  RefinedPlanOutput,
+  RefinedScoreOutput,
+} from './aiContext.ts';
+
 export type LocalAIStage = 'idle' | 'voice' | 'vision' | 'ready' | 'error';
 export type ModelPhase = 'idle' | 'downloading' | 'initializing' | 'ready' | 'error';
 
@@ -403,4 +410,90 @@ export async function describeMealImageLocally(dataUrl: string): Promise<string>
     imageDataUrl: dataUrl,
   });
   return (res.caption ?? '').trim();
+}
+
+function callWorkerWithTimeout<T>(
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Local AI coaching skipped.'));
+  }
+  const id = `req_${++reqSeq}`;
+  const w = ensureWorker();
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      pending.delete(id);
+      reject(new Error('Local AI coaching skipped.'));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      pending.delete(id);
+      reject(new Error('Local AI coaching timed out.'));
+    }, timeoutMs);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    pending.set(id, {
+      resolve: (val: unknown) => {
+        cleanup();
+        resolve(val as T);
+      },
+      reject: (err: Error) => {
+        cleanup();
+        reject(err);
+      },
+    });
+    w.postMessage({ id, ...payload });
+  });
+}
+
+export async function isLocalAICachedOnDevice(): Promise<boolean> {
+  if (state.visionReady || state.cachedOnDevice || hasLocalAICacheFlag()) {
+    return true;
+  }
+  return verifyBrowserCachePresent();
+}
+
+export async function refineScoreCoachingLocally(
+  context: NormalizedScoreContext,
+  timeoutMs = 25_000,
+  signal?: AbortSignal,
+): Promise<RefinedScoreOutput | null> {
+  try {
+    const available = await isLocalAICachedOnDevice();
+    if (!available || signal?.aborted) return null;
+    const res = await callWorkerWithTimeout<{ refined: RefinedScoreOutput }>(
+      { action: 'refine-score', context },
+      timeoutMs,
+      signal,
+    );
+    return res?.refined ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function refinePlanLocally(
+  context: NormalizedPlanContext,
+  timeoutMs = 25_000,
+  signal?: AbortSignal,
+): Promise<RefinedPlanOutput | null> {
+  try {
+    const available = await isLocalAICachedOnDevice();
+    if (!available || signal?.aborted) return null;
+    const res = await callWorkerWithTimeout<{ refined: RefinedPlanOutput }>(
+      { action: 'refine-plan', context },
+      timeoutMs,
+      signal,
+    );
+    return res?.refined ?? null;
+  } catch {
+    return null;
+  }
 }
