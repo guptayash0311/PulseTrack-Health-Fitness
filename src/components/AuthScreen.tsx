@@ -115,6 +115,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onBack }) => {
               split and daily nutrition plan.
             </span>
           </div>
+
+          <p className="mt-6 pt-4 border-t border-[#EEF1EE] text-center text-[11px] text-[#7A847E]">
+            © {new Date().getFullYear()} PulseTrack · Made by{' '}
+            <span className="font-semibold text-[#141816]">Yash Gupta</span>
+          </p>
         </div>
       </div>
     </div>

@@ -5,6 +5,7 @@ import {
   BookOpen,
   Cpu,
   Dumbbell,
+  MessageSquarePlus,
   Pencil,
   Play,
   Plus,
@@ -1079,9 +1080,9 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
                   PulseTrack Walkthrough
                 </h3>
                 <p className="text-sm text-[#B8C2BC] leading-relaxed">
-                  Take a quick 9-step live spotlight tour that points right to
+                  Take a quick 11-step live spotlight tour that points right to
                   each control inside PulseTrack—date strip, workout, meals,
-                  fitness score, menu, BMI, and customization tools.
+                  fitness score, feedback button, menu, BMI, and customization tools.
                 </p>
                 <button
                   type="button"
@@ -1127,6 +1128,15 @@ export const PlanEditorModal: React.FC<PlanEditorModalProps> = ({
                   <p className="text-xs text-[#525B56] leading-relaxed">
                     Once downloaded, Whisper Tiny and SmolVLM-256M stay cached on
                     your device so you never hit cloud API key limits.
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white border border-[#E2E6E3] p-4 space-y-1.5 sm:col-span-2">
+                  <MessageSquarePlus className="w-4 h-4 text-[#059669]" />
+                  <h4 className="text-sm font-bold text-[#141816]">Feedback &amp; Bug Reports</h4>
+                  <p className="text-xs text-[#525B56] leading-relaxed">
+                    Tap the feedback icon in the top bar (or in the menu) to send
+                    suggestions, request new features, or report bugs by category
+                    and severity. Track team replies anytime under My Reports.
                   </p>
                 </div>
               </div>

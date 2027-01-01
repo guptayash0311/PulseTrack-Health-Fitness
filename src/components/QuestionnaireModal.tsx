@@ -3,10 +3,14 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Cpu,
+  Download,
+  Loader2,
   Sparkles,
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import type { LocalAIState } from '../lib/localAiClient.ts';
 import { generatePersonalizedPlan } from '../lib/planGenerator.ts';
 import { getBmiCategory } from '../lib/nutritionEstimator.ts';
 import type {
@@ -21,7 +25,9 @@ import type {
 interface QuestionnaireModalProps {
   open: boolean;
   user: UserProfile | null;
+  aiState: LocalAIState;
   onClose: () => void;
+  onOpenAILoader: () => void;
   onApplied: (updatedUser: UserProfile) => void;
 }
 
@@ -55,10 +61,13 @@ const DIET_OPTIONS: Array<{ id: DietPreference; label: string }> = [
 export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
   open,
   user,
+  aiState,
   onClose,
+  onOpenAILoader,
   onApplied,
 }) => {
   const [step, setStep] = useState(0);
+  const [preparingPlan, setPreparingPlan] = useState(false);
   const [gender, setGender] = useState<GenderOption>(user?.gender ?? 'male');
   const [goal, setGoal] = useState<FitnessGoal>(user?.fitnessGoal ?? 'muscle_gain');
   const [experience, setExperience] = useState<ExperienceLevel>(
@@ -125,6 +134,20 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
   const totalSteps = 5; // 0: Profile & Goal, 1: Experience & Schedule, 2: Body & BMI, 3: Diet, 4: Plan Preview
   const isFirst = step === 0;
   const isLast = step === totalSteps - 1;
+  const aiReady = aiState.voiceReady && aiState.visionReady;
+  const aiCached = aiReady || aiState.cachedOnDevice;
+
+  const handleNext = () => {
+    if (step === 3) {
+      setPreparingPlan(true);
+      window.setTimeout(() => {
+        setPreparingPlan(false);
+        setStep(4);
+      }, 650);
+      return;
+    }
+    setStep((s) => s + 1);
+  };
 
   const handleApply = async () => {
     setSaving(true);
@@ -469,19 +492,64 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
             </>
           )}
 
-          {step === 4 && (
+          {preparingPlan && (
+            <div className="py-16 flex flex-col items-center justify-center text-center space-y-3">
+              <Loader2 className="w-8 h-8 text-[#059669] animate-spin" />
+              <h2 className="font-display text-lg font-bold text-[#141816]">
+                Building your matched preset plan…
+              </h2>
+              <p className="text-xs text-[#525B56] max-w-xs leading-relaxed">
+                Matching your weekly split, set/rep scheme, hydration target, and
+                diet cards to your profile.
+              </p>
+            </div>
+          )}
+
+          {!preparingPlan && step === 4 && (
             <>
               <div>
                 <h2 className="font-display text-xl font-bold text-[#141816]">
-                  Your Personalized Plan
+                  {aiCached ? 'Your Tailored Preset Plan' : 'Matched Preset Plan Applied'}
                 </h2>
                 <p className="mt-1 text-sm text-[#525B56]">{previewPlan.summary}</p>
               </div>
 
-              <div className="rounded-2xl bg-[#ECFDF5] border border-[#059669]/25 p-3.5 text-xs text-[#141816] leading-relaxed">
-                <strong className="text-[#059669]">Honest AI Verdict: </strong>
-                {previewPlan.aiVerdict}
-              </div>
+              {aiCached ? (
+                <div className="rounded-2xl bg-[#ECFDF5] border border-[#059669]/25 p-3.5 text-xs text-[#141816] leading-relaxed flex items-start gap-2.5">
+                  <Cpu className="w-4 h-4 text-[#059669] shrink-0 mt-0.5" />
+                  <div>
+                    <strong className="text-[#059669]">Preset + Local AI Ready: </strong>
+                    Your weekly split uses PulseTrack’s structured coaching preset for
+                    your goal, BMI, and equipment so it’s safe and ready immediately.
+                    Your cached local AI models (Whisper Tiny &amp; SmolVLM) will
+                    handle offline voice notes and meal photo scans. You can edit any
+                    card anytime.
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900 leading-relaxed space-y-2.5">
+                  <div>
+                    <strong className="text-amber-950">
+                      Local AI isn’t downloaded yet:
+                    </strong>{' '}
+                    We matched a structured <strong>preset plan</strong> for your body
+                    profile, goal, equipment, and diet preference. You can edit every
+                    workout and meal card later to make it truly yours—or download the
+                    local AI models for offline meal photo &amp; voice note logging.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenAILoader();
+                    }}
+                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-xl bg-[#141816] text-xs font-semibold text-white hover:bg-[#262C29]"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#10B981]" />
+                    <span>Download Local AI Models</span>
+                  </button>
+                </div>
+              )}
 
               <div className="space-y-2">
                 <p className="text-xs font-semibold text-[#141816]">Weekly Split Preview</p>
@@ -537,18 +605,24 @@ export const QuestionnaireModal: React.FC<QuestionnaireModalProps> = ({
 
           <button
             type="button"
-            disabled={saving}
-            onClick={isLast ? handleApply : () => setStep((s) => s + 1)}
+            disabled={saving || preparingPlan}
+            onClick={isLast ? handleApply : handleNext}
             className="flex-1 min-h-[48px] rounded-2xl bg-[#141816] text-sm font-semibold text-white inline-flex items-center justify-center gap-2 hover:bg-[#262C29] disabled:opacity-60 transition-colors"
           >
             <span>
               {saving
                 ? 'Applying your plan…'
-                : isLast
-                  ? 'Accept & Start Tour'
-                  : 'Next'}
+                : preparingPlan
+                  ? 'Preparing preview…'
+                  : isLast
+                    ? aiCached
+                      ? 'Accept & Start Tour'
+                      : 'Accept Preset & Start Tour'
+                    : step === 3
+                      ? 'Build My Plan Preview'
+                      : 'Next'}
             </span>
-            {!isLast && <ArrowRight className="w-4 h-4 text-[#10B981]" />}
+            {!isLast && !preparingPlan && <ArrowRight className="w-4 h-4 text-[#10B981]" />}
           </button>
         </div>
       </div>

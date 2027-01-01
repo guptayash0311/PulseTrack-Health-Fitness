@@ -22,21 +22,32 @@ type TransformersModule = {
 
 let transformersPromise: Promise<TransformersModule> | null = null;
 
+function isLowMemoryDevice(): boolean {
+  const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+  return typeof mem === 'number' && mem > 0 && mem <= 4;
+}
+
 function loadTransformers(): Promise<TransformersModule> {
   if (!transformersPromise) {
     transformersPromise = (
       import(/* @vite-ignore */ TRANSFORMERS_CDN_URL) as Promise<TransformersModule>
-    ).then((mod) => {
-      mod.env.allowLocalModels = false;
-      mod.env.useBrowserCache = true;
-      if (mod.env.backends?.onnx?.wasm) {
-        mod.env.backends.onnx.wasm.wasmPaths = TRANSFORMERS_DIST_URL;
-      }
-      return mod;
-    }).catch((err) => {
-      transformersPromise = null;
-      throw err;
-    });
+    )
+      .then((mod) => {
+        mod.env.allowLocalModels = false;
+        mod.env.useBrowserCache = true;
+        if (mod.env.backends?.onnx?.wasm) {
+          mod.env.backends.onnx.wasm.wasmPaths = TRANSFORMERS_DIST_URL;
+          // Restrict WASM thread pool on low-RAM mobile browsers to cut peak memory
+          if (isLowMemoryDevice()) {
+            mod.env.backends.onnx.wasm.numThreads = 1;
+          }
+        }
+        return mod;
+      })
+      .catch((err) => {
+        transformersPromise = null;
+        throw err;
+      });
   }
   return transformersPromise;
 }
@@ -47,7 +58,6 @@ type ModelStage = 'voice' | 'vision';
 const WHISPER_MODEL = 'onnx-community/whisper-tiny.en';
 const VISION_MODEL = 'HuggingFaceTB/SmolVLM-256M-Instruct';
 
-// Expected large ONNX weight files so byte progress stays smooth until all files finish
 const INIT_TIMEOUT_MS = 60_000;
 
 interface DeviceCapabilities {
@@ -56,10 +66,55 @@ interface DeviceCapabilities {
 }
 
 let cachedCaps: DeviceCapabilities | null = null;
+// Only keep ONE heavy model session alive in RAM at a time to prevent mobile OOM crashes.
+// Both models stay permanently stored in the browser Cache API on disk.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-let transcriberPromise: Promise<any> | null = null;
+let transcriberPromise: Promise<{ model: any; device: DeviceKind }> | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let visionBundlePromise: Promise<{ processor: any; model: any; device: DeviceKind }> | null = null;
+
+async function safeDispose(obj: unknown): Promise<void> {
+  if (!obj || typeof obj !== 'object') return;
+  const disposable = obj as { dispose?: () => Promise<void> | void };
+  if (typeof disposable.dispose === 'function') {
+    try {
+      await disposable.dispose();
+    } catch {
+      // Ignore disposal errors
+    }
+  }
+}
+
+async function releaseVoiceModel(): Promise<void> {
+  if (!transcriberPromise) return;
+  const prev = transcriberPromise;
+  transcriberPromise = null;
+  try {
+    const bundle = await prev;
+    await safeDispose(bundle?.model);
+  } catch {
+    // Previous load failed; nothing to dispose
+  }
+}
+
+async function releaseVisionModel(): Promise<void> {
+  if (!visionBundlePromise) return;
+  const prev = visionBundlePromise;
+  visionBundlePromise = null;
+  try {
+    const bundle = await prev;
+    await safeDispose(bundle?.model);
+  } catch {
+    // Previous load failed; nothing to dispose
+  }
+}
+
+function isOutOfMemoryError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /out of memory|oom|allocation|bad_alloc|arraybuffer|memory access|offset is out of bounds/i.test(
+    msg,
+  );
+}
 
 async function detectCapabilities(): Promise<DeviceCapabilities> {
   if (cachedCaps) return cachedCaps;
@@ -111,7 +166,6 @@ function shortFileName(file: string): string {
 
 function makeProgressTracker(stage: ModelStage) {
   const fileProgress = new Map<string, { loaded: number; total: number; done: boolean }>();
-  let allFilesDownloadedAt = 0;
 
   const emitProgress = (
     phase: 'downloading' | 'initializing',
@@ -176,7 +230,6 @@ function makeProgressTracker(stage: ModelStage) {
       });
     }
 
-    // Only count files that reported real byte sizes when computing percent
     let loaded = 0;
     let total = 0;
     let pendingCount = 0;
@@ -191,7 +244,6 @@ function makeProgressTracker(stage: ModelStage) {
       }
     }
 
-    // Cap at 99% while downloading; 100% is reserved for stage-ready after session init
     const rawPct =
       total > 0
         ? Math.round((loaded / total) * 100)
@@ -199,12 +251,10 @@ function makeProgressTracker(stage: ModelStage) {
           ? Math.round(info.progress)
           : 0;
 
-    // Never jump to 99% just because tokenizer/config finished before ONNX weights started
     const maxPct = hasOnnxFile ? 99 : Math.min(rawPct, 12);
     const pct = Math.min(maxPct, Math.max(0, rawPct));
 
     if (hasOnnxFile && pendingCount === 0) {
-      if (!allFilesDownloadedAt) allFilesDownloadedAt = Date.now();
       emitProgress('initializing', 99, 'Initializing engine on device...', 'initializing', rawFile);
     } else {
       const isWeight = rawFile.endsWith('.onnx') || rawFile.endsWith('.onnx_data');
@@ -222,12 +272,14 @@ function makeProgressTracker(stage: ModelStage) {
     },
     resetForFallback() {
       fileProgress.clear();
-      allFilesDownloadedAt = 0;
     },
   };
 }
 
 async function getTranscriber() {
+  // Always free vision model RAM before loading voice model
+  await releaseVisionModel();
+
   if (!transcriberPromise) {
     const caps = await detectCapabilities();
     const tracker = makeProgressTracker('voice');
@@ -246,7 +298,6 @@ async function getTranscriber() {
           );
           return { model, device: 'webgpu' as DeviceKind };
         } catch {
-          // Fall through to universal WASM q8 (~41 MB)
           tracker.resetForFallback();
           cachedCaps = { device: 'wasm', hasShaderF16: false };
           self.postMessage({ type: 'device', device: 'wasm' });
@@ -269,6 +320,9 @@ async function getTranscriber() {
 }
 
 async function getVisionBundle() {
+  // Always free voice model RAM before loading vision model
+  await releaseVoiceModel();
+
   if (!visionBundlePromise) {
     const caps = await detectCapabilities();
     const tracker = makeProgressTracker('vision');
@@ -280,7 +334,15 @@ async function getVisionBundle() {
         progress_callback: tracker.callback,
       });
 
-      // Prefer compact q4f16 on WebGPU with shader-f16 (~189 MB total vs 387 MB previously)
+      // Disable multi-tile image splitting on SmolVLM to slash peak RAM & speed up mobile inference
+      try {
+        if (processor?.image_processor && 'do_image_splitting' in processor.image_processor) {
+          processor.image_processor.do_image_splitting = false;
+        }
+      } catch {
+        // Ignore if processor config is frozen
+      }
+
       if (caps.device === 'webgpu' && caps.hasShaderF16) {
         try {
           const model = await withTimeout(
@@ -291,22 +353,13 @@ async function getVisionBundle() {
                 decoder_model_merged: 'q4f16',
               },
               device: 'webgpu',
-              progress_callback: (info: {
-                status?: string;
-                file?: string;
-                loaded?: number;
-                total?: number;
-                progress?: number;
-              }) => {
-                tracker.callback(info);
-              },
+              progress_callback: tracker.callback,
             }),
             INIT_TIMEOUT_MS,
             'SmolVLM WebGPU init',
           );
           return { processor, model, device: 'webgpu' as DeviceKind };
         } catch {
-          // Fallback cleanly to WASM q8 if WebGPU shader compilation fails or stalls
           tracker.resetForFallback();
           cachedCaps = { device: 'wasm', hasShaderF16: false };
           self.postMessage({ type: 'device', device: 'wasm' });
@@ -314,6 +367,7 @@ async function getVisionBundle() {
       }
 
       tracker.notifyInitializing('Switching to compatible WASM engine...');
+      // Prefer q8 quantized weights on WASM to keep RAM usage well below mobile tab limits
       const model = await VisionModel.from_pretrained(VISION_MODEL, {
         dtype: {
           embed_tokens: 'q8',
@@ -336,11 +390,18 @@ async function getVisionBundle() {
 type WorkerRequest =
   | { id: string; action: 'preload'; loadVision?: boolean; loadVoice?: boolean }
   | { id: string; action: 'transcribe'; audio: Float32Array }
-  | { id: string; action: 'describe-image'; imageDataUrl: string };
+  | { id: string; action: 'describe-image'; imageDataUrl: string }
+  | { id: string; action: 'release-memory' };
 
 self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
+    if (msg.action === 'release-memory') {
+      await Promise.all([releaseVoiceModel(), releaseVisionModel()]);
+      self.postMessage({ id: msg.id, type: 'result', data: { released: true } });
+      return;
+    }
+
     if (msg.action === 'preload') {
       const caps = await detectCapabilities();
       const effectiveDevice: DeviceKind =
@@ -353,11 +414,17 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         const voice = await getTranscriber();
         finalDevice = voice.device;
         self.postMessage({ type: 'stage-ready', stage: 'voice', device: voice.device });
+        // Release Whisper from RAM immediately before caching SmolVLM (weights stay cached on disk)
+        if (msg.loadVision !== false) {
+          await releaseVoiceModel();
+        }
       }
       if (msg.loadVision !== false) {
         const vision = await getVisionBundle();
         finalDevice = vision.device;
         self.postMessage({ type: 'stage-ready', stage: 'vision', device: vision.device });
+        // Free heavy model RAM right after caching completes; reloads quickly from Cache API when used
+        await releaseVisionModel();
       }
 
       self.postMessage({ id: msg.id, type: 'result', data: { ready: true, device: finalDevice } });
@@ -378,10 +445,8 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
     }
 
     if (msg.action === 'describe-image') {
-      const [{ RawImage }, { processor, model }] = await Promise.all([
-        loadTransformers(),
-        getVisionBundle(),
-      ]);
+      const { RawImage } = await loadTransformers();
+      const { processor, model } = await getVisionBundle();
       const image = await RawImage.fromURL(msg.imageDataUrl);
       const messages = [
         {
@@ -390,7 +455,7 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
             { type: 'image' },
             {
               type: 'text',
-              text: 'List the foods visible on this plate in one short sentence. No extra commentary.',
+              text: 'List the foods on this plate in one short sentence.',
             },
           ],
         },
@@ -398,21 +463,50 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
       const prompt = processor.apply_chat_template(messages, {
         add_generation_prompt: true,
       });
-      const inputs = await processor(prompt, [image]);
-      const generatedIds = await model.generate({
-        ...inputs,
-        max_new_tokens: 48,
-        do_sample: false,
-      });
-      const inputLen = inputs.input_ids.dims.at(-1) ?? 0;
-      const decoded = processor.batch_decode(generatedIds.slice(null, [inputLen, null]), {
-        skip_special_tokens: true,
-      });
-      const caption = String(decoded?.[0] ?? '').trim();
-      self.postMessage({ id: msg.id, type: 'result', data: { caption } });
+
+      let inputs: Record<string, { dims?: number[]; dispose?: () => void }> | null = null;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let generatedIds: any = null;
+      try {
+        inputs = await processor(prompt, [image], { do_image_splitting: false });
+        generatedIds = await model.generate({
+          ...inputs,
+          max_new_tokens: 36,
+          do_sample: false,
+        });
+        const inputLen = inputs?.input_ids?.dims?.at(-1) ?? 0;
+        const decoded = processor.batch_decode(
+          generatedIds.slice(null, [inputLen, null]),
+          { skip_special_tokens: true },
+        );
+        const caption = String(decoded?.[0] ?? '').trim();
+        self.postMessage({ id: msg.id, type: 'result', data: { caption } });
+      } finally {
+        // Free ONNX input/output tensors immediately to prevent mobile memory buildup
+        if (inputs) {
+          for (const val of Object.values(inputs)) {
+            await safeDispose(val);
+          }
+        }
+        await safeDispose(generatedIds);
+        // On low-memory phones, release the vision session right after decoding
+        if (isLowMemoryDevice()) {
+          await releaseVisionModel();
+        }
+      }
       return;
     }
   } catch (err) {
+    if (isOutOfMemoryError(err)) {
+      await Promise.all([releaseVoiceModel(), releaseVisionModel()]);
+      self.postMessage({
+        id: msg.id,
+        type: 'error',
+        error:
+          'This device ran low on memory while running the photo AI model. Close other browser tabs and try again, or type your meal instead.',
+      });
+      return;
+    }
     const message =
       err instanceof Error ? err.message : 'Local AI task failed on this device.';
     self.postMessage({ id: msg.id, type: 'error', error: message });

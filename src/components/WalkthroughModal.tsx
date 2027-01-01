@@ -54,6 +54,16 @@ const TOUR_STEPS: TourStep[] = [
     radius: 24,
   },
   {
+    selector: '[data-tour="feedback-button"]',
+    title: 'Send feedback or report a bug',
+    description:
+      'Tap this icon from any screen to share suggestions, request new features, or report a bug with category & severity so we can fix it fast.',
+    requiresView: 'hub',
+    requiresDrawer: false,
+    padding: 4,
+    radius: 14,
+  },
+  {
     selector: '[data-tour="menu-button"]',
     title: 'Open the main menu',
     description:
@@ -88,6 +98,16 @@ const TOUR_STEPS: TourStep[] = [
     title: 'BMI, goals & AI cache',
     description:
       'Enter your BMI (or calculate from weight & height), adjust your water goal, or manage cached offline AI.',
+    requiresView: 'hub',
+    requiresDrawer: true,
+    padding: 4,
+    radius: 14,
+  },
+  {
+    selector: '[data-tour="drawer-feedback"]',
+    title: 'Track feedback & replies',
+    description:
+      'You can also open Feedback & Bug Reports here and check My Reports to see status updates and replies from the team.',
     requiresView: 'hub',
     requiresDrawer: true,
     padding: 4,

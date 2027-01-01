@@ -258,6 +258,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             </button>
             <button
               type="button"
+              data-tour="drawer-feedback"
               onClick={() => {
                 onClose();
                 onOpenFeedback();
@@ -297,6 +298,10 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             <LogOut className="w-4 h-4" />
             <span>Sign Out</span>
           </button>
+          <p className="pt-1 text-center text-[11px] text-[#7A847E]">
+            © {new Date().getFullYear()} PulseTrack · Made by{' '}
+            <span className="font-semibold text-[#141816]">Yash Gupta</span>
+          </p>
         </div>
       </aside>
     </div>

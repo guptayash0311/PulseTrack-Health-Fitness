@@ -44,7 +44,9 @@ export const HeroScreen: React.FC<HeroScreenProps> = ({ onEnter }) => {
               PulseTrack
             </span>
           </div>
-          <PWAInstallButton variant="compact" />
+          <span className="text-[11px] font-medium text-[#9AA59F] whitespace-nowrap">
+            By Yash Gupta
+          </span>
         </header>
 
         {/* Bottom-weighted Thumb-Zone Content on Mobile */}
@@ -63,7 +65,7 @@ export const HeroScreen: React.FC<HeroScreenProps> = ({ onEnter }) => {
             evening.
           </p>
 
-          <div className="pt-2 space-y-4">
+          <div className="pt-2 space-y-3">
             <button
               type="button"
               onClick={onEnter}
@@ -73,13 +75,20 @@ export const HeroScreen: React.FC<HeroScreenProps> = ({ onEnter }) => {
               <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-1" />
             </button>
 
-            <div className="flex items-center justify-center lg:justify-start gap-2 text-xs text-[#9AA59F]">
+            <PWAInstallButton variant="hero" />
+
+            <div className="pt-1 flex items-center justify-center lg:justify-start gap-2 text-xs text-[#9AA59F]">
               <span>Weekly Split</span>
               <span aria-hidden="true">·</span>
               <span>Voice &amp; Photo Logs</span>
               <span aria-hidden="true">·</span>
               <span>Offline PWA</span>
             </div>
+
+            <p className="pt-2 text-center lg:text-left text-[11px] text-[#7D8983]">
+              © {new Date().getFullYear()} PulseTrack · Made by{' '}
+              <span className="font-semibold text-[#C8D1CC]">Yash Gupta</span>
+            </p>
           </div>
         </div>
       </div>

@@ -60,18 +60,96 @@ function serializeUser(u: typeof users.$inferSelect) {
   };
 }
 
+function safePhotoUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' ? parsed.toString().slice(0, 500) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isVerifiedOwner(req: AuthRequest): boolean {
+  const email = (req.user?.email ?? '').toLowerCase();
+  return email === OWNER_EMAIL && req.user?.email_verified === true;
+}
+
+// Lightweight in-memory sliding-window rate limiter for abuse protection
+interface Bucket {
+  count: number;
+  resetAt: number;
+}
+function createRateLimiter(maxRequests: number, windowMs: number, message: string) {
+  const buckets = new Map<string, Bucket>();
+  return (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
+    const key = req.user?.uid || req.ip || 'anon';
+    const now = Date.now();
+    // Periodic cleanup so memory cannot grow unbounded
+    if (buckets.size > 5000) {
+      for (const [k, b] of buckets.entries()) {
+        if (b.resetAt <= now) buckets.delete(k);
+      }
+    }
+    const existing = buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (existing.count >= maxRequests) {
+      const retrySec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({ error: message });
+      return;
+    }
+    existing.count += 1;
+    next();
+  };
+}
+
+const apiLimiter = createRateLimiter(
+  120,
+  60_000,
+  'Too many requests. Please wait a moment and try again.',
+);
+const feedbackLimiter = createRateLimiter(
+  5,
+  10 * 60_000,
+  'You have submitted several reports recently. Please wait a few minutes before sending another.',
+);
+const questionnaireLimiter = createRateLimiter(
+  6,
+  10 * 60_000,
+  'Too many plan regenerations. Please wait a few minutes and try again.',
+);
+
 async function resolveUser(req: AuthRequest) {
   const decoded = req.user!;
   return ensureUserAndDefaults(
     decoded.uid,
     decoded.email ?? `${decoded.uid}@pulsetrack.local`,
-    typeof decoded.name === 'string' ? decoded.name : null,
-    typeof decoded.picture === 'string' ? decoded.picture : null,
+    typeof decoded.name === 'string' ? decoded.name.slice(0, 80) : null,
+    safePhotoUrl(decoded.picture),
   );
 }
 
 const app = express();
-app.use(express.json({ limit: '4mb' }));
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Baseline HTTP security headers (iframe-friendly for AI Studio preview)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  next();
+});
+
+// All AI runs locally in-browser; no API route accepts large binary/image uploads.
+app.use(express.json({ limit: '64kb' }));
+app.use('/api', apiLimiter);
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
@@ -521,131 +599,140 @@ const questionnaireSchema = z.object({
   bmiIsManual: z.boolean().optional(),
 });
 
-app.post('/api/onboarding/questionnaire', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const parsed = questionnaireSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Please complete all questionnaire selections.' });
-      return;
-    }
+app.post(
+  '/api/onboarding/questionnaire',
+  requireAuth,
+  questionnaireLimiter,
+  async (req: AuthRequest, res) => {
+    try {
+      const parsed = questionnaireSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Please complete all questionnaire selections.' });
+        return;
+      }
 
-    const user = await resolveUser(req);
-    const data = parsed.data;
-    const plan = generatePersonalizedPlan({
-      gender: data.gender,
-      fitnessGoal: data.fitnessGoal,
-      experienceLevel: data.experienceLevel,
-      daysPerWeek: data.daysPerWeek,
-      equipment: data.equipment,
-      dietPreference: data.dietPreference,
-      weightKg: data.weightKg ?? null,
-      heightCm: data.heightCm ?? null,
-      manualBmi: data.manualBmi ?? null,
-      bmiIsManual: data.bmiIsManual ?? false,
-    });
-
-    const updatedUsers = await db
-      .update(users)
-      .set({
+      const user = await resolveUser(req);
+      const data = parsed.data;
+      const plan = generatePersonalizedPlan({
         gender: data.gender,
         fitnessGoal: data.fitnessGoal,
         experienceLevel: data.experienceLevel,
         daysPerWeek: data.daysPerWeek,
         equipment: data.equipment,
         dietPreference: data.dietPreference,
-        weightKg: data.weightKg ?? user.weightKg,
-        heightCm: data.heightCm ?? user.heightCm,
-        bmi: plan.bmi ?? user.bmi,
-        bmiIsManual: data.bmiIsManual ?? user.bmiIsManual,
-        waterTargetMl: plan.waterTargetMl,
-        questionnaireCompleted: true,
-        updatedAt: new Date(),
-      })
-      .where(eq(users.id, user.id))
-      .returning();
+        weightKg: data.weightKg ?? null,
+        heightCm: data.heightCm ?? null,
+        manualBmi: data.manualBmi ?? null,
+        bmiIsManual: data.bmiIsManual ?? false,
+      });
 
-    // Update Mon–Sun workout plan with generated personalized split + matched animations
-    for (const dayPlan of plan.workoutDays) {
-      const existingDay = await db
-        .select()
-        .from(workoutDays)
-        .where(
-          and(
-            eq(workoutDays.userId, user.id),
-            eq(workoutDays.dayOfWeek, dayPlan.dayOfWeek),
-          ),
-        )
-        .limit(1);
-
-      let dayId: number;
-      if (existingDay[0]) {
-        dayId = existingDay[0].id;
-        await db
-          .update(workoutDays)
+      const updatedUser = await db.transaction(async (tx) => {
+        const updatedUsers = await tx
+          .update(users)
           .set({
-            title: dayPlan.title,
-            subtitle: dayPlan.subtitle,
-            isRestDay: dayPlan.isRestDay,
+            gender: data.gender,
+            fitnessGoal: data.fitnessGoal,
+            experienceLevel: data.experienceLevel,
+            daysPerWeek: data.daysPerWeek,
+            equipment: data.equipment,
+            dietPreference: data.dietPreference,
+            weightKg: data.weightKg ?? user.weightKg,
+            heightCm: data.heightCm ?? user.heightCm,
+            bmi: plan.bmi ?? user.bmi,
+            bmiIsManual: data.bmiIsManual ?? user.bmiIsManual,
+            waterTargetMl: plan.waterTargetMl,
+            questionnaireCompleted: true,
+            updatedAt: new Date(),
           })
-          .where(eq(workoutDays.id, dayId));
-        await db
-          .delete(workoutItems)
-          .where(and(eq(workoutItems.userId, user.id), eq(workoutItems.workoutDayId, dayId)));
-      } else {
-        const insertedDay = await db
-          .insert(workoutDays)
-          .values({
-            userId: user.id,
-            dayOfWeek: dayPlan.dayOfWeek,
-            title: dayPlan.title,
-            subtitle: dayPlan.subtitle,
-            isRestDay: dayPlan.isRestDay,
-          })
+          .where(eq(users.id, user.id))
           .returning();
-        dayId = insertedDay[0].id;
-      }
 
-      if (dayPlan.items.length > 0) {
-        await db.insert(workoutItems).values(
-          dayPlan.items.map((item, idx) => ({
+        // Update Mon–Sun workout plan atomically with generated split
+        for (const dayPlan of plan.workoutDays) {
+          const existingDay = await tx
+            .select()
+            .from(workoutDays)
+            .where(
+              and(
+                eq(workoutDays.userId, user.id),
+                eq(workoutDays.dayOfWeek, dayPlan.dayOfWeek),
+              ),
+            )
+            .limit(1);
+
+          let dayId: number;
+          if (existingDay[0]) {
+            dayId = existingDay[0].id;
+            await tx
+              .update(workoutDays)
+              .set({
+                title: dayPlan.title,
+                subtitle: dayPlan.subtitle,
+                isRestDay: dayPlan.isRestDay,
+              })
+              .where(eq(workoutDays.id, dayId));
+            await tx
+              .delete(workoutItems)
+              .where(and(eq(workoutItems.userId, user.id), eq(workoutItems.workoutDayId, dayId)));
+          } else {
+            const insertedDay = await tx
+              .insert(workoutDays)
+              .values({
+                userId: user.id,
+                dayOfWeek: dayPlan.dayOfWeek,
+                title: dayPlan.title,
+                subtitle: dayPlan.subtitle,
+                isRestDay: dayPlan.isRestDay,
+              })
+              .returning();
+            dayId = insertedDay[0].id;
+          }
+
+          if (dayPlan.items.length > 0) {
+            await tx.insert(workoutItems).values(
+              dayPlan.items.map((item, idx) => ({
+                userId: user.id,
+                workoutDayId: dayId,
+                category: item.category,
+                name: item.name,
+                target: item.target,
+                animationKey: item.animationKey,
+                sortOrder: idx,
+                isActive: true,
+              })),
+            );
+          }
+        }
+
+        // Replace nutrition templates atomically
+        await tx.delete(nutritionTemplates).where(eq(nutritionTemplates.userId, user.id));
+        await tx.insert(nutritionTemplates).values(
+          plan.nutritionTemplates.map((tpl, idx) => ({
             userId: user.id,
-            workoutDayId: dayId,
-            category: item.category,
-            name: item.name,
-            target: item.target,
-            animationKey: item.animationKey,
+            kind: tpl.kind,
+            title: tpl.title,
+            subtitle: tpl.subtitle,
+            animationKey: tpl.animationKey,
             sortOrder: idx,
             isActive: true,
           })),
         );
-      }
+
+        return updatedUsers[0];
+      });
+
+      res.json({
+        ok: true,
+        user: serializeUser(updatedUser),
+        summary: plan.summary,
+        aiVerdict: plan.aiVerdict,
+      });
+    } catch (error) {
+      console.error('POST /api/onboarding/questionnaire failed:', error);
+      res.status(500).json({ error: 'Failed to generate your personalized plan.' });
     }
-
-    // Replace nutrition templates with personalized diet & water cards
-    await db.delete(nutritionTemplates).where(eq(nutritionTemplates.userId, user.id));
-    await db.insert(nutritionTemplates).values(
-      plan.nutritionTemplates.map((tpl, idx) => ({
-        userId: user.id,
-        kind: tpl.kind,
-        title: tpl.title,
-        subtitle: tpl.subtitle,
-        animationKey: tpl.animationKey,
-        sortOrder: idx,
-        isActive: true,
-      })),
-    );
-
-    res.json({
-      ok: true,
-      user: serializeUser(updatedUsers[0]),
-      summary: plan.summary,
-      aiVerdict: plan.aiVerdict,
-    });
-  } catch (error) {
-    console.error('POST /api/onboarding/questionnaire failed:', error);
-    res.status(500).json({ error: 'Failed to generate your personalized plan.' });
-  }
-});
+  },
+);
 
 const updateDaySchema = z.object({
   title: z.string().trim().min(1).max(80),
@@ -719,10 +806,23 @@ app.post('/api/plans/workout-item', requireAuth, async (req: AuthRequest, res) =
       return;
     }
 
+    const dayCountRow = await db
+      .select({ value: count() })
+      .from(workoutItems)
+      .where(
+        and(eq(workoutItems.userId, user.id), eq(workoutItems.workoutDayId, parsed.data.workoutDayId)),
+      );
+    if (Number(dayCountRow[0]?.value ?? 0) >= 30) {
+      res.status(400).json({ error: 'Maximum of 30 exercises per day reached.' });
+      return;
+    }
+
     const existingItems = await db
       .select({ sortOrder: workoutItems.sortOrder })
       .from(workoutItems)
-      .where(eq(workoutItems.workoutDayId, parsed.data.workoutDayId))
+      .where(
+        and(eq(workoutItems.userId, user.id), eq(workoutItems.workoutDayId, parsed.data.workoutDayId)),
+      )
       .orderBy(desc(workoutItems.sortOrder))
       .limit(1);
 
@@ -835,6 +935,15 @@ app.post('/api/plans/nutrition-template', requireAuth, async (req: AuthRequest, 
     }
 
     const user = await resolveUser(req);
+    const userTplCount = await db
+      .select({ value: count() })
+      .from(nutritionTemplates)
+      .where(eq(nutritionTemplates.userId, user.id));
+    if (Number(userTplCount[0]?.value ?? 0) >= 25) {
+      res.status(400).json({ error: 'Maximum of 25 nutrition cards reached.' });
+      return;
+    }
+
     const existing = await db
       .select({ sortOrder: nutritionTemplates.sortOrder })
       .from(nutritionTemplates)
@@ -1063,7 +1172,7 @@ const createFeedbackSchema = z.object({
   pageContext: z.string().trim().max(40).nullable().optional(),
 });
 
-app.post('/api/feedback', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/feedback', requireAuth, feedbackLimiter, async (req: AuthRequest, res) => {
   try {
     const parsed = createFeedbackSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1128,8 +1237,7 @@ app.get('/api/feedback/mine', requireAuth, async (req: AuthRequest, res) => {
 // Super-Admin Dashboard routes (strictly restricted server-side to OWNER_EMAIL)
 app.get('/api/admin/overview', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const email = (req.user?.email ?? '').toLowerCase();
-    if (email !== OWNER_EMAIL) {
+    if (!isVerifiedOwner(req)) {
       res.status(403).json({ error: 'Forbidden: Super admin access only.' });
       return;
     }
@@ -1236,8 +1344,7 @@ const updateAdminFeedbackSchema = z.object({
 
 app.patch('/api/admin/feedback/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const email = (req.user?.email ?? '').toLowerCase();
-    if (email !== OWNER_EMAIL) {
+    if (!isVerifiedOwner(req)) {
       res.status(403).json({ error: 'Forbidden: Super admin access only.' });
       return;
     }

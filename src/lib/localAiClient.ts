@@ -325,37 +325,76 @@ export async function transcribeAudioLocally(blob: Blob): Promise<string> {
   return (res.text ?? '').trim();
 }
 
+export function isLowMemoryDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+  return typeof mem === 'number' && mem > 0 && mem <= 4;
+}
+
+export async function releaseLocalAIMemory(): Promise<void> {
+  if (!worker) return;
+  try {
+    await callWorker<{ released: boolean }>({ action: 'release-memory' });
+  } catch {
+    // Ignore release errors when worker is idle or restarting
+  }
+}
+
 export async function resizeImageFileToDataUrl(
   file: File,
-  maxSize = 512,
+  maxSize = 384,
 ): Promise<string> {
-  const rawUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result ?? ''));
-    reader.onerror = () => reject(new Error('Failed to read photo.'));
-    reader.readAsDataURL(file);
-  });
-
-  return new Promise<string>((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
-      const w = Math.max(1, Math.round(img.width * scale));
-      const h = Math.max(1, Math.round(img.height * scale));
-      const canvas = document.createElement('canvas');
+  // Fast low-RAM path using createImageBitmap so raw 12 MP camera files are never decoded as full-size base64
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    const canvas = document.createElement('canvas');
+    try {
+      bitmap = await createImageBitmap(file);
+      const scale = Math.min(1, maxSize / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
       canvas.width = w;
       canvas.height = h;
       const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve(rawUrl);
-        return;
+      if (ctx) {
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        return canvas.toDataURL('image/jpeg', 0.78);
       }
-      ctx.drawImage(img, 0, 0, w, h);
-      resolve(canvas.toDataURL('image/jpeg', 0.85));
-    };
-    img.onerror = () => resolve(rawUrl);
-    img.src = rawUrl;
-  });
+    } catch {
+      // Fall through to object URL path below
+    } finally {
+      bitmap?.close();
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
+  // Fallback low-RAM path using object URL (released immediately after draw)
+  const objectUrl = URL.createObjectURL(file);
+  const canvas = document.createElement('canvas');
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode selected photo.'));
+      el.src = objectUrl;
+    });
+    const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas unavailable on this browser.');
+    }
+    ctx.drawImage(img, 0, 0, w, h);
+    return canvas.toDataURL('image/jpeg', 0.78);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 export async function describeMealImageLocally(dataUrl: string): Promise<string> {

@@ -688,7 +688,9 @@ export default function App() {
       <QuestionnaireModal
         open={questionnaireOpen}
         user={daily?.user ?? null}
+        aiState={aiState}
         onClose={handleQuestionnaireClose}
+        onOpenAILoader={() => setAiLoaderOpen(true)}
         onApplied={() => void handleQuestionnaireApplied()}
       />
 

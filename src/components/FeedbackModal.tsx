@@ -25,10 +25,9 @@ interface FeedbackModalProps {
 const BUG_CATEGORIES = [
   'Workout',
   'Nutrition',
-  'Water Pour',
+  'Hydration',
   'Fitness Score',
   'Local AI',
-  'Animations',
   'Profile / BMI',
   'UI / Layout',
   'Performance',
@@ -37,12 +36,12 @@ const BUG_CATEGORIES = [
 
 const IDEA_CATEGORIES = [
   'Workout Plans',
-  'Animations',
   'Nutrition & Meals',
   'Water Tracking',
   'Local AI',
   'Fitness Score',
   'Profile & Goals',
+  'UI / Cards',
   'Other',
 ];
 
@@ -297,7 +296,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                   maxLength={120}
                   placeholder={
                     type === 'bug'
-                      ? 'e.g. Lat Pulldown animation lagged on Safari'
+                      ? 'e.g. Meal photo scan ran out of memory on mobile'
                       : 'e.g. Add rest timer between sets'
                   }
                   className="w-full min-h-[46px] rounded-xl border border-[#E2E6E3] bg-white px-3.5 text-sm focus:border-[#059669] focus:outline-none"

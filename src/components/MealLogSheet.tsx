@@ -12,7 +12,8 @@ import { authFetch } from '../lib/firebase.ts';
 import {
   describeMealImageLocally,
   getLocalAIState,
-  preloadLocalAI,
+  isLowMemoryDevice,
+  releaseLocalAIMemory,
   resizeImageFileToDataUrl,
   transcribeAudioLocally,
 } from '../lib/localAiClient.ts';
@@ -86,6 +87,8 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop();
       }
+      // Free heavy on-device AI session RAM once the meal sheet closes
+      if (item) void releaseLocalAIMemory();
     };
   }, [item]);
 
@@ -114,16 +117,18 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
     }
 
     setProcessing(true);
-    setProcessingLabel('Resizing photo & analyzing locally...');
+    setProcessingLabel('Compressing photo for low-memory scan...');
     try {
-      const resizedUrl = await resizeImageFileToDataUrl(file, 512);
+      const resizedUrl = await resizeImageFileToDataUrl(file, 384);
       setPhotoPreview(resizedUrl);
 
-      if (!getLocalAIState().visionReady) {
-        setProcessingLabel('Loading local meal vision model...');
-        void preloadLocalAI();
-      }
+      setProcessingLabel(
+        getLocalAIState().visionReady || getLocalAIState().cachedOnDevice
+          ? 'Analyzing meal locally (single-model mode)...'
+          : 'Loading compact meal vision model...',
+      );
 
+      // Load ONLY SmolVLM (never call preloadLocalAI here, which previously loaded Whisper + SmolVLM together!)
       const caption = await describeMealImageLocally(resizedUrl);
       if (!caption) {
         setError('No food description detected. Please type a short note below.');
@@ -136,9 +141,10 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
       setError(
         err instanceof Error
           ? `${err.message} You can still type your meal below.`
-          : 'Local meal recognition could not run on this device. Please type your meal below.',
+          : 'Local meal recognition ran low on memory on this device. Please type your meal below.',
       );
     } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
       setProcessing(false);
       setProcessingLabel('');
     }
@@ -435,9 +441,14 @@ export const MealLogSheet: React.FC<MealLogSheetProps> = ({
                     Snap or upload your meal photo
                   </span>
                   <span className="text-xs text-[#525B56]">
-                    Analyzed privately inside your browser · editable before saving
+                    Auto-resized to 384px for low-RAM offline analysis · editable before saving
                   </span>
                 </button>
+              )}
+              {isLowMemoryDevice() && (
+                <p className="text-[11px] text-[#525B56] px-1">
+                  Low-memory phone detected: PulseTrack runs one AI model at a time and frees RAM automatically after each scan.
+                </p>
               )}
             </div>
           )}
